@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustmotion studio</title>
+<style>
+  :root {
+    --bg: #0b0d12; --panel: #12151d; --panel2: #191d27; --line: #262b38;
+    --text: #e6e8ee; --muted: #8b92a5; --accent: #f97316; --accent2: #38bdf8;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  .app { display: grid; grid-template-columns: 260px 1fr; grid-template-rows: 1fr auto; height: 100vh; }
+  aside { grid-row: 1 / 3; background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  .brand { padding: 14px 16px; font-weight: 700; font-size: 15px; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: center; }
+  .brand i { width: 18px; height: 18px; border-radius: 50%; background: linear-gradient(135deg, #f97316, #ef4444); display: inline-block; }
+  h3 { margin: 16px 16px 8px; font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  .comps { list-style: none; margin: 0; padding: 0 8px; overflow: auto; }
+  .comps li { padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+  .comps li:hover { background: var(--panel2); }
+  .comps li.active { background: #2a1a0e; color: #fdba74; }
+  .comps small { display: block; color: var(--muted); font-size: 11px; }
+  .props { padding: 0 16px; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+  .props label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 11px; }
+  input, select, button { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  input:focus, select:focus { outline: 1px solid var(--accent2); }
+  button { cursor: pointer; }
+  button:hover { border-color: #3b4252; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #111; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  .spacer { flex: 1; }
+  .render { padding: 16px; border-top: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+  .render .row { display: flex; gap: 8px; }
+  .render .row > * { flex: 1; }
+  #renderStatus { color: var(--muted); font-size: 12px; word-break: break-all; min-height: 1em; }
+  main { display: flex; align-items: center; justify-content: center; min-height: 0; min-width: 0; padding: 20px; position: relative;
+    background-image: radial-gradient(#1a1e28 1px, transparent 1px); background-size: 16px 16px; }
+  canvas { max-width: 100%; max-height: 100%; box-shadow: 0 10px 40px rgba(0,0,0,.5); background: #000; }
+  .hud { position: absolute; top: 12px; right: 16px; color: var(--muted); font: 11px ui-monospace, monospace; text-align: right; }
+  footer { background: var(--panel); border-top: 1px solid var(--line); padding: 10px 16px 14px; }
+  .controls { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+  .controls .time { font: 12px ui-monospace, monospace; color: var(--muted); min-width: 220px; }
+  .controls button { width: 36px; height: 30px; padding: 0; }
+  .timeline { position: relative; }
+  #scrub { width: 100%; accent-color: var(--accent); margin: 0; }
+  .tracks { margin-top: 6px; display: flex; flex-direction: column; gap: 3px; }
+  .track { position: relative; height: 14px; background: var(--panel2); border-radius: 3px; }
+  .track span { position: absolute; top: 0; bottom: 0; background: #0e4a5e; border: 1px solid var(--accent2); border-radius: 3px;
+    font-size: 10px; line-height: 12px; padding: 0 4px; white-space: nowrap; overflow: hidden; color: #bae6fd; }
+  .kbd { color: var(--muted); font-size: 11px; margin-left: auto; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand"><i></i> rustmotion studio</div>
+    <h3>Komposisi</h3>
+    <ul class="comps" id="comps"></ul>
+    <h3>Props</h3>
+    <div class="props" id="props"><span class="empty">—</span></div>
+    <div class="spacer"></div>
+    <div class="render">
+      <div class="row">
+        <select id="format"><option>mp4</option><option>webm</option><option>gif</option></select>
+        <button class="primary" id="renderBtn">Render</button>
+      </div>
+      <div id="renderStatus"></div>
+    </div>
+  </aside>
+  <main>
+    <canvas id="view"></canvas>
+    <div class="hud" id="hud"></div>
+  </main>
+  <footer>
+    <div class="controls">
+      <button id="toStart" title="Ke awal (Home)">⏮</button>
+      <button id="prev" title="Frame sebelumnya (←)">◀︎</button>
+      <button id="play" title="Putar/jeda (Spasi)">▶</button>
+      <button id="next" title="Frame berikutnya (→)">▶︎</button>
+      <button id="loop" title="Ulang (L)">🔁</button>
+      <button id="mute" title="Suara (M)">🔊</button>
+      <span class="time" id="time"></span>
+      <label>Kualitas
+        <select id="scale">
+          <option value="0.25">25%</option><option value="0.5" selected>50%</option><option value="1">100%</option>
+        </select>
+      </label>
+      <span class="kbd">Spasi putar · ←/→ frame · Shift = 10 frame · Home awal</span>
+    </div>
+    <div class="timeline">
+      <input type="range" id="scrub" min="0" max="0" value="0">
+      <div class="tracks" id="tracks"></div>
+    </div>
+  </footer>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+const canvas = $('view'), g = canvas.getContext('2d');
+const S = {
+  comps: [], comp: null, frame: 0, playing: false, loop: true, muted: false,
+  props: {}, scale: 0.5, startTime: 0, startFrame: 0,
+  cache: new Map(), pending: new Set(), inflight: 0, lastDrawn: -1, renderMs: 0, audios: [],
+};
+const MAX_INFLIGHT = 6, LOOKAHEAD = 24, CACHE_MAX = 400;
+
+function token() { return S.comp.id + '|' + S.scale + '|' + JSON.stringify(S.props); }
+function frameUrl(f) {
+  const q = new URLSearchParams({ comp: S.comp.id, frame: f, scale: S.scale });
+  for (const [k, v] of Object.entries(S.props)) q.set('p.' + k, v);
+  return '/frame?' + q;
+}
+function fmtTime(f) {
+  const s = f / S.comp.fps, m = Math.floor(s / 60);
+  return `${String(m).padStart(2, '0')}:${(s - m * 60).toFixed(2).padStart(5, '0')}`;
+}
+
+async function fetchFrame(f) {
+  const tok = token(), key = tok + ':' + f;
+  if (S.cache.has(key) || S.pending.has(key)) return;
+  S.pending.add(key); S.inflight++;
+  try {
+    const r = await fetch(frameUrl(f));
+    if (!r.ok) throw new Error(await r.text());
+    S.renderMs = parseFloat(r.headers.get('X-Render-Ms') || '0');
+    const bmp = await createImageBitmap(await r.blob());
+    if (tok === token()) {
+      S.cache.set(key, bmp);
+      while (S.cache.size > CACHE_MAX) {
+        const [k, v] = S.cache.entries().next().value; v.close(); S.cache.delete(k);
+      }
+    } else bmp.close();
+  } catch (e) { console.error(e); }
+  finally { S.pending.delete(key); S.inflight--; pump(); draw(); }
+}
+
+function pump() {
+  if (!S.comp) return;
+  const d = S.comp.duration;
+  // Utamakan frame saat ini, lalu prefetch ke depan.
+  for (let i = 0; i < (S.playing ? LOOKAHEAD : 1) && S.inflight < MAX_INFLIGHT; i++) {
+    let f = S.frame + i;
+    if (f >= d) { if (!S.loop) break; f %= d; }
+    fetchFrame(f);
+  }
+}
+
+function draw() {
+  if (!S.comp) return;
+  const tok = token();
+  let bmp = S.cache.get(tok + ':' + S.frame);
+  if (!bmp) { // tampilkan frame terdekat sebelumnya selama menunggu
+    for (let f = S.frame - 1; f >= Math.max(0, S.frame - 30) && !bmp; f--) bmp = S.cache.get(tok + ':' + f);
+  }
+  if (bmp) {
+    if (canvas.width !== bmp.width || canvas.height !== bmp.height) { canvas.width = bmp.width; canvas.height = bmp.height; }
+    g.drawImage(bmp, 0, 0);
+  }
+  $('time').textContent = `${fmtTime(S.frame)} / ${fmtTime(S.comp.duration)}   frame ${S.frame} / ${S.comp.duration - 1}`;
+  $('scrub').value = S.frame;
+  $('hud').textContent = `${S.comp.width}×${S.comp.height} @ ${S.comp.fps}fps · render ${S.renderMs.toFixed(1)}ms · cache ${S.cache.size}`;
+}
+
+function setFrame(f, fromUser) {
+  const d = S.comp.duration;
+  S.frame = Math.max(0, Math.min(d - 1, f | 0));
+  if (fromUser && S.playing) { S.startFrame = S.frame; S.startTime = performance.now(); syncAudio(true); }
+  pump(); draw();
+}
+
+// ---------- audio ----------
+function buildAudio() {
+  S.audios.forEach(a => { a.el.pause(); a.el.src = ''; });
+  S.audios = S.comp.audio.map((t, i) => {
+    const el = new Audio(`/audio?comp=${encodeURIComponent(S.comp.id)}&i=${i}`);
+    el.preload = 'auto'; el.loop = t.loop;
+    return { t, el };
+  });
+  const tr = $('tracks'); tr.innerHTML = '';
+  S.comp.audio.forEach(t => {
+    const row = document.createElement('div'); row.className = 'track';
+    const s = document.createElement('span');
+    s.style.left = (t.from / S.comp.duration * 100) + '%';
+    s.style.width = ((t.end - t.from) / S.comp.duration * 100) + '%';
+    s.textContent = '♪ ' + t.path.split(/[\\/]/).pop();
+    row.appendChild(s); tr.appendChild(row);
+  });
+}
+function gainAt(t, f) {
+  const fps = S.comp.fps, local = (f - t.from) / fps, len = (t.end - t.from) / fps;
+  let gn = t.volume;
+  if (t.fadeIn > 0) gn *= Math.min(1, local / t.fadeIn);
+  if (t.fadeOut > 0) gn *= Math.min(1, (len - local) / t.fadeOut);
+  return Math.max(0, Math.min(1, gn));
+}
+function syncAudio(force) {
+  for (const { t, el } of S.audios) {
+    const inside = S.playing && !S.muted && S.frame >= t.from && S.frame < t.end;
+    if (!inside) { if (!el.paused) el.pause(); continue; }
+    el.volume = gainAt(t, S.frame);
+    let want = t.trimStart + (S.frame - t.from) / S.comp.fps;
+    if (t.loop && el.duration) want %= el.duration;
+    if (el.paused || force || Math.abs(el.currentTime - want) > 0.25) el.currentTime = want;
+    if (el.paused) el.play().catch(() => {});
+  }
+}
+
+// ---------- playback ----------
+function play() {
+  if (!S.comp) return;
+  if (S.frame >= S.comp.duration - 1) S.frame = 0;
+  S.playing = true; S.startFrame = S.frame; S.startTime = performance.now();
+  $('play').textContent = '⏸'; syncAudio(true); pump();
+}
+function pause() { S.playing = false; $('play').textContent = '▶'; syncAudio(); }
+function tick(now) {
+  if (S.playing && S.comp) {
+    let f = S.startFrame + Math.floor((now - S.startTime) / 1000 * S.comp.fps);
+    if (f >= S.comp.duration) {
+      if (S.loop) { S.startFrame = 0; S.startTime = now; f = 0; S.frame = 0; syncAudio(true); }
+      else { f = S.comp.duration - 1; pause(); }
+    }
+    if (f !== S.frame) { S.frame = f; pump(); draw(); syncAudio(); }
+  }
+  requestAnimationFrame(tick);
+}
+
+// ---------- UI ----------
+function selectComp(c) {
+  pause();
+  S.comp = c; S.frame = 0; S.props = { ...c.props };
+  S.cache.forEach(b => b.close()); S.cache.clear();
+  document.querySelectorAll('.comps li').forEach(li => li.classList.toggle('active', li.dataset.id === c.id));
+  $('scrub').max = c.duration - 1;
+  const box = $('props'); box.innerHTML = '';
+  const keys = Object.keys(c.props);
+  if (!keys.length) box.innerHTML = '<span class="empty">Tidak ada props</span>';
+  for (const k of keys) {
+    const l = document.createElement('label'); l.textContent = k;
+    const inp = document.createElement('input'); inp.value = S.props[k];
+    inp.addEventListener('input', () => { S.props[k] = inp.value; S.cache.forEach(b => b.close()); S.cache.clear(); pump(); });
+    l.appendChild(inp); box.appendChild(l);
+  }
+  history.replaceState(null, '', '#' + encodeURIComponent(c.id));
+  buildAudio(); pump(); draw();
+}
+
+async function init() {
+  S.comps = await (await fetch('/api/compositions')).json();
+  const ul = $('comps');
+  for (const c of S.comps) {
+    const li = document.createElement('li'); li.dataset.id = c.id;
+    li.innerHTML = `${c.id}<small>${c.width}×${c.height} · ${c.fps}fps · ${(c.duration / c.fps).toFixed(1)}s</small>`;
+    li.onclick = () => selectComp(c);
+    ul.appendChild(li);
+  }
+  const want = decodeURIComponent(location.hash.slice(1));
+  if (S.comps.length) selectComp(S.comps.find(c => c.id === want) || S.comps[0]);
+  requestAnimationFrame(tick);
+}
+
+$('play').onclick = () => S.playing ? pause() : play();
+$('prev').onclick = () => setFrame(S.frame - 1, true);
+$('next').onclick = () => setFrame(S.frame + 1, true);
+$('toStart').onclick = () => setFrame(0, true);
+$('loop').onclick = () => { S.loop = !S.loop; $('loop').style.opacity = S.loop ? 1 : .4; };
+$('mute').onclick = () => { S.muted = !S.muted; $('mute').textContent = S.muted ? '🔇' : '🔊'; syncAudio(true); };
+$('scrub').oninput = (e) => setFrame(+e.target.value, true);
+$('scale').onchange = (e) => { S.scale = +e.target.value; S.cache.forEach(b => b.close()); S.cache.clear(); pump(); };
+$('renderBtn').onclick = async () => {
+  const btn = $('renderBtn'), st = $('renderStatus');
+  btn.disabled = true; st.textContent = 'Merender…';
+  const q = new URLSearchParams({ comp: S.comp.id, format: $('format').value });
+  for (const [k, v] of Object.entries(S.props)) q.set('p.' + k, v);
+  try {
+    const r = await (await fetch('/api/render?' + q, { method: 'POST' })).json();
+    st.textContent = r.ok ? `✔ ${r.path} (${r.seconds}s)` : '✖ ' + r.error;
+  } catch (e) { st.textContent = '✖ ' + e; }
+  btn.disabled = false;
+};
+document.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
+  const step = e.shiftKey ? 10 : 1;
+  if (e.code === 'Space') { e.preventDefault(); S.playing ? pause() : play(); }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); setFrame(S.frame - step, true); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); setFrame(S.frame + step, true); }
+  else if (e.key === 'Home') setFrame(0, true);
+  else if (e.key === 'End') setFrame(S.comp.duration - 1, true);
+  else if (e.key === 'l') $('loop').click();
+  else if (e.key === 'm') $('mute').click();
+});
+init();
+</script>
+</body>
+</html>

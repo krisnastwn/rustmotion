@@ -3,6 +3,8 @@
 //!   cargo run --release --example showcase -- render Intro out/intro.mp4
 //!   cargo run --release --example showcase -- still Intro --frame 45
 //!   cargo run --release --example showcase -- render Counter --prop title="Pengunjung" --prop target=9876
+//!   cargo run --release --example showcase -- render Fitur out/fitur.mp4
+//!   cargo run --release --example showcase -- studio
 
 use rustmotion::prelude::*;
 
@@ -139,6 +141,95 @@ fn counter(ctx: &Ctx, bold: &Font, regular: &Font) -> Node {
     ])
 }
 
+/// Buat aset demo (video uji + musik + efek suara) dengan ffmpeg jika belum ada.
+fn make_assets() -> (String, String, String) {
+    let dir = "out/assets";
+    std::fs::create_dir_all(dir).expect("buat folder aset");
+    let clip = format!("{dir}/clip.mp4");
+    let music = format!("{dir}/music.wav");
+    let pop = format!("{dir}/pop.wav");
+    let run = |args: &[&str], out: &str| {
+        if std::path::Path::new(out).exists() {
+            return;
+        }
+        let ok = std::process::Command::new("ffmpeg").args(["-y", "-v", "error"]).args(args).arg(out).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "ffmpeg gagal membuat {out}");
+    };
+    run(&["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=8", "-c:v", "libx264", "-pix_fmt", "yuv420p"], &clip);
+    run(
+        &["-f", "lavfi", "-i",
+          "aevalsrc='(0.16*sin(2*PI*261.63*t)+0.12*sin(2*PI*329.63*t)+0.10*sin(2*PI*392*t)+0.06*sin(2*PI*523.25*t))*(0.65+0.35*sin(2*PI*2*t))':s=44100:d=12"],
+        &music,
+    );
+    run(&["-f", "lavfi", "-i", "sine=f=880:d=0.25", "-af", "afade=t=out:st=0.02:d=0.23,volume=0.8"], &pop);
+    (clip, music, pop)
+}
+
+fn scene_features(ctx: &Ctx, clip: &Video, bold: &Font, regular: &Font) -> Node {
+    let (cx, _) = ctx.center();
+    let f = ctx.f();
+
+    // 1) Video sebagai latar, di-blur + digelapkan.
+    let backdrop = group([
+        video(clip, -70.0, -70.0, W + 140.0, H + 140.0).looped().blur(14.0),
+        fill_frame(ctx, Color::hex("#020617").with_alpha(0.55)),
+    ]);
+
+    // 2) Kartu video tajam dengan drop shadow, masuk dengan pegas.
+    let s = spring(f - 10.0, ctx.fps, SpringConfig { damping: 14.0, ..Default::default() });
+    let (vw, vh) = (480.0, 270.0);
+    let (vx, vy) = (110.0, 210.0);
+    let card = group([
+        rect(vx - 8.0, vy - 8.0, vw + 16.0, vh + 16.0).radius(16.0).fill(Color::hex("#f8fafc")),
+        video(clip, vx, vy, vw, vh).start_from(60),
+    ])
+    .shadow(Color::rgba(0, 0, 0, 200), 18.0, 0.0, 16.0)
+    .scale_at(s, vx + vw / 2.0, vy + vh / 2.0)
+    .opacity(s.min(1.0));
+
+    // 3) Judul yang "fokus" dari blur ke tajam, dengan glow.
+    let focus = interpolate_with(f, &[0.0, 30.0], &[24.0, 0.0], InterpolateOptions::clamp().easing(Easing::EaseOut));
+    let title = text("Blur · Shadow · Video · Audio", bold)
+        .size(54.0)
+        .align(Align::Center)
+        .at(cx, 70.0)
+        .glow(Color::hex("#f97316"), 10.0)
+        .blur(focus)
+        .opacity(interpolate_clamped(f, &[0.0, 15.0], &[0.0, 1.0]));
+
+    // 4) Text shaping: kerning, ligatur, RTL (Arab & Ibrani) + fallback font otomatis.
+    let lines = [
+        ("Kerning", "AVATAR · Wave · To"),
+        ("Arab", "مرحبا بالعالم"),
+        ("Ibrani", "שלום עולם"),
+        ("Campuran", "Rust ❤ مرحبا 123"),
+    ];
+    let mut rows = Vec::new();
+    for (i, (label, sample)) in lines.iter().enumerate() {
+        let appear = interpolate_clamped(f, &[40.0 + i as f32 * 12.0, 55.0 + i as f32 * 12.0], &[0.0, 1.0]);
+        let y = 215.0 + i as f32 * 72.0;
+        rows.push(
+            group([
+                text(*label, regular).size(18.0).at(700.0, y).fill(Color::hex("#94a3b8")),
+                text(*sample, bold).size(40.0).at(700.0, y + 22.0),
+            ])
+            .translate((1.0 - appear) * 40.0, 0.0)
+            .opacity(appear),
+        );
+    }
+
+    // 5) Visualisasi "beat" yang mengikuti musik (2 Hz tremolo).
+    let bars: Vec<Node> = (0..24)
+        .map(|i| {
+            let t = ctx.time();
+            let h = 10.0 + 30.0 * (0.5 + 0.5 * (2.0 * std::f32::consts::TAU * t + i as f32 * 0.5).sin()).powi(2);
+            rect(110.0 + i as f32 * 20.0, 600.0 - h, 12.0, h).radius(4.0).fill(Color::hex("#38bdf8").mix(Color::hex("#f472b6"), i as f32 / 23.0))
+        })
+        .collect();
+
+    group([backdrop, card, title, group(rows), group(bars).opacity(interpolate_clamped(f, &[20.0, 40.0], &[0.0, 1.0]))])
+}
+
 fn main() {
     let bold = Font::system_sans(true).expect("font bold");
     let regular = Font::system_sans(false).expect("font regular");
@@ -157,9 +248,24 @@ fn main() {
     let total = series.total();
     let series = series.build();
 
+    let (clip_path, music, pop) = make_assets();
+    let clip = Video::open(&clip_path).expect("buka video");
+
     let (b4, r4) = (bold.clone(), regular.clone());
+    let (b5, r5) = (bold.clone(), regular.clone());
     Project::new()
-        .add(Composition::new("Intro", W as u32, H as u32, 30.0, total, move |ctx| group([bg(ctx), series.clone()])))
+        .add(
+            Composition::new("Intro", W as u32, H as u32, 30.0, total, move |ctx| group([bg(ctx), series.clone()]))
+                .audio(Audio::new(&music).volume(0.6).fade_in(1.0).fade_out(1.5).looped())
+                .audio(Audio::new(&pop).from(8))
+                .audio(Audio::new(&pop).from(100))
+                .audio(Audio::new(&pop).from(190)),
+        )
+        .add(
+            Composition::new("Fitur", W as u32, H as u32, 30.0, 180, move |ctx| scene_features(ctx, &clip, &b5, &r5))
+                .audio(Audio::new(&music).volume(0.7).fade_in(0.5).fade_out(1.0))
+                .audio(Audio::new(&pop).from(10)),
+        )
         .add(
             Composition::new("Counter", 1080, 1080, 30.0, 120, move |ctx| counter(ctx, &b4, &r4))
                 .prop("title", "Total Pengguna")

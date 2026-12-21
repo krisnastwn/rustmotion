@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use tiny_skia::{Pixmap, Transform};
 
+use crate::effects::Effect;
 use crate::font::Font;
+use crate::video::Video;
 use crate::Ctx;
 
 /// Warna RGBA 8-bit (tidak premultiplied).
@@ -112,6 +114,20 @@ pub struct TextNode {
     pub max_chars: Option<usize>,
 }
 
+#[derive(Clone)]
+pub struct VideoNode {
+    pub video: Video,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// Lewati N frame pertama video.
+    pub start_from: i64,
+    pub playback_rate: f32,
+    /// Ulangi video saat habis.
+    pub looped: bool,
+}
+
 #[derive(Clone, Default)]
 pub enum Node {
     #[default]
@@ -120,6 +136,10 @@ pub enum Node {
     Shape { shape: Shape, fill: Option<Paint>, stroke: Option<(Paint, f32)> },
     Text(TextNode),
     Image { pixmap: Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32 },
+    /// Frame video yang mengikuti `ctx.frame` (seperti `<OffthreadVideo>`).
+    Video(VideoNode),
+    /// Subtree yang dirender ke layer terpisah lalu diberi efek (blur, shadow).
+    Effect { child: Box<Node>, effect: Effect },
     /// Render `component` hanya di rentang `[from, from + duration)`;
     /// frame di dalamnya dimulai dari 0 (seperti `<Sequence>` di Remotion).
     Sequence { from: i64, duration: Option<i64>, component: Component },
@@ -173,6 +193,12 @@ pub fn text(s: impl Into<String>, font: &Font) -> Node {
 
 pub fn image(pixmap: &Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) -> Node {
     Node::Image { pixmap: pixmap.clone(), x, y, w, h }
+}
+
+/// Layer video di posisi (x, y) dengan ukuran (w, h). Frame mengikuti `ctx.frame`
+/// dari `Sequence` terdekat, jadi taruh di dalam `sequence(...)` untuk menunda mulainya.
+pub fn video(v: &Video, x: f32, y: f32, w: f32, h: f32) -> Node {
+    Node::Video(VideoNode { video: v.clone(), x, y, w, h, start_from: 0, playback_rate: 1.0, looped: false })
 }
 
 /// Muat PNG dari disk untuk dipakai dengan [`image`].
@@ -309,6 +335,40 @@ impl Node {
             t.max_chars = Some(n);
         }
         self
+    }
+
+    // --- video ---
+    pub fn start_from(mut self, frames: i64) -> Node {
+        if let Node::Video(v) = &mut self {
+            v.start_from = frames;
+        }
+        self
+    }
+    pub fn playback_rate(mut self, r: f32) -> Node {
+        if let Node::Video(v) = &mut self {
+            v.playback_rate = r;
+        }
+        self
+    }
+    pub fn looped(mut self) -> Node {
+        if let Node::Video(v) = &mut self {
+            v.looped = true;
+        }
+        self
+    }
+
+    // --- efek ---
+    /// Blur gaussian (sigma dalam piksel, seperti CSS `blur()`).
+    pub fn blur(self, sigma: f32) -> Node {
+        Node::Effect { child: Box::new(self), effect: Effect::Blur(sigma) }
+    }
+    /// Drop shadow mengikuti bentuk alpha node.
+    pub fn shadow(self, color: Color, blur: f32, dx: f32, dy: f32) -> Node {
+        Node::Effect { child: Box::new(self), effect: Effect::Shadow { color, blur, dx, dy } }
+    }
+    /// Pendaran (shadow tanpa offset).
+    pub fn glow(self, color: Color, blur: f32) -> Node {
+        self.shadow(color, blur, 0.0, 0.0)
     }
 
     // --- transform & opacity (diterapkan sesuai urutan pemanggilan) ---

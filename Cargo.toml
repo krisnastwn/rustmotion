@@ -7,8 +7,9 @@ license = "MIT"
 
 [dependencies]
 tiny-skia = "0.11"
-ttf-parser = "0.25"
 rayon = "1"
+rustybuzz = "0.20.1"
+unicode-bidi = "0.3.18"
 
 [profile.dev]
 opt-level = 2

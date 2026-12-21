@@ -5,6 +5,7 @@ use tiny_skia::{
     Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
+use crate::effects::{gaussian_blur, tint, Effect};
 use crate::node::{Color, Node, Paint, Shape};
 use crate::Ctx;
 
@@ -151,6 +152,41 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             let sy = h / pixmap.height() as f32;
             let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
             pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, ts.pre_translate(*x, *y).pre_scale(sx, sy), None);
+        }
+        Node::Video(v) => {
+            let fps = ctx.fps;
+            let mut idx = v.start_from + (ctx.frame as f32 * v.playback_rate).floor() as i64;
+            if v.looped {
+                let total = v.video.duration_in_frames(fps);
+                if total > 0 {
+                    idx = idx.rem_euclid(total);
+                }
+            }
+            if let Some(pixmap) = v.video.frame(idx, fps) {
+                let sx = v.w / pixmap.width() as f32;
+                let sy = v.h / pixmap.height() as f32;
+                let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, ts.pre_translate(v.x, v.y).pre_scale(sx, sy), None);
+            }
+        }
+        Node::Effect { child, effect } => {
+            let Some(mut layer) = Pixmap::new(pm.width(), pm.height()) else { return };
+            draw(child, &mut layer, ts, opacity, ctx);
+            // Skala efek mengikuti transform (agar blur ikut membesar saat di-scale).
+            let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
+            match *effect {
+                Effect::Blur(sigma) => {
+                    gaussian_blur(&mut layer, sigma * k);
+                }
+                Effect::Shadow { color, blur, dx, dy } => {
+                    let mut sh = layer.clone();
+                    tint(&mut sh, color);
+                    gaussian_blur(&mut sh, blur * k);
+                    let (ox, oy) = (ts.sx * dx + ts.kx * dy, ts.ky * dx + ts.sy * dy);
+                    pm.draw_pixmap(0, 0, sh.as_ref(), &PixmapPaint::default(), Transform::from_translate(ox, oy), None);
+                }
+            }
+            pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         Node::Sequence { from, duration, component } => {
             let rel = ctx.frame - from;

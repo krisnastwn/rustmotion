@@ -16,6 +16,10 @@ Frame dirender paralel (rayon + tiny-skia) lalu di-encode oleh **ffmpeg**.
 | `<Img>`                                | `image(&load_png("a.png")?, x, y, w, h)`            |
 | input props                            | `.prop("k", "default")` + `--prop k=v` → `ctx.prop("k")` |
 | `npx remotion render` / `still`        | `cargo run -- render <id>` / `still <id> --frame N` |
+| Remotion Studio                        | `cargo run -- studio` → http://localhost:3000       |
+| `<Audio>`                              | `.audio(Audio::new("a.mp3").from(30).volume(0.8).fade_out(1.0))` |
+| `<OffthreadVideo>`                     | `video(&Video::open("a.mp4")?, x, y, w, h).start_from(60)` |
+| CSS `filter: blur()` / `drop-shadow()` | `.blur(8.0)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` |
 
 ## Kebutuhan
 - Rust 1.75+
@@ -29,7 +33,11 @@ cargo run --release --example showcase -- render Intro out/intro.mp4
 cargo run --release --example showcase -- render Intro out/intro.gif --frames 0-99
 cargo run --release --example showcase -- still Intro --frame 150
 cargo run --release --example showcase -- render Counter --prop title="Pengunjung" --prop target=9876
+cargo run --release --example showcase -- render Fitur out/fitur.mp4   # video + audio + blur + RTL
+cargo run --release --example showcase -- studio                       # preview di browser
 ```
+
+Contoh `showcase` membuat sendiri aset demo (video uji & musik) di `out/assets/` memakai ffmpeg.
 
 Output: `.mp4`/`.mov`/`.mkv` (H.264), `.webm` (VP9), `.gif`.
 
@@ -59,21 +67,70 @@ fn main() {
 }
 ```
 
+## Studio
+`<bin> studio [--port 3000]` membuka preview interaktif di browser:
+- daftar komposisi, play/pause real-time dengan prefetch frame, scrub timeline, loop, langkah per frame
+- audio diputar sinkron (termasuk fade & volume), track audio terlihat di timeline
+- edit props langsung (preview ter-update), pilih kualitas 25/50/100%
+- tombol **Render** ke `out/<id>.mp4|webm|gif`
+- pintasan: Spasi, ←/→ (Shift = 10 frame), Home/End, L (loop), M (mute)
+
+Server HTTP-nya memakai `std::net` saja, tanpa dependensi tambahan. Setelah mengubah kode,
+jalankan ulang (atau pakai `cargo watch -x "run --example showcase -- studio"`).
+
+## Audio
+```rust
+Composition::new(...)
+    .audio(Audio::new("musik.mp3").volume(0.6).fade_in(1.0).fade_out(2.0).looped())
+    .audio(Audio::new("whoosh.wav").from(45))               // mulai di frame 45
+    .audio(Audio::new("narasi.wav").from(90).duration(120).trim_start(2.5))
+```
+Semua track dicampur ffmpeg (`amix`) dan dimuxing sebagai AAC (mp4) atau Opus (webm).
+Render parsial (`--frames A-B`) menggeser audio agar tetap sinkron. GIF tidak punya audio.
+
+## Video sebagai layer
+```rust
+let clip = Video::open("klip.mp4")?;          // diprobe dengan ffprobe
+video(&clip, 0.0, 0.0, 1280.0, 720.0)          // mengikuti ctx.frame
+    .start_from(30).playback_rate(1.5).looped()
+```
+Frame di-decode streaming lewat ffmpeg dengan cache dan seek otomatis (akses acak di Studio tetap cepat).
+Taruh di dalam `sequence(...)` untuk menunda mulainya. Untuk suara klip, tambahkan `Audio::new("klip.mp4")`.
+
+## Efek
+`.blur(sigma)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` — subtree dirender ke layer terpisah,
+lalu diberi blur gaussian (3× box blur). Efek ikut ter-skala bersama transform. Bisa ditumpuk:
+`text(..).glow(orange, 10.0).blur(fokus)`.
+
+## Teks
+Shaping memakai **rustybuzz** (port HarfBuzz): kerning, ligatur, huruf Arab tersambung, dan
+urutan bidi (RTL/LTR campuran) via **unicode-bidi**. Font punya rantai fallback:
+`Font::load("a.ttf")?.fallback(&Font::load("noto-arabic.ttf")?)`. `Font::system_sans` otomatis
+menambahkan fallback berjangkauan luas (DejaVu/Noto) bila ada.
+
 ## Primitif
 - Bentuk: `rect` (+ `.radius`), `circle`, `line`, `polygon`, `arc`, `path`
 - Teks: `text(s, &font)` + `.size .at .align .line_height .letter_spacing .max_chars` (efek mesin ketik), multi-baris dengan `\n`
 - Paint: `Color` (`hex`, `with_alpha`, `mix`), `Paint::linear`, `Paint::radial`
 - Modifier (berlaku sesuai urutan panggil): `.fill .stroke .translate .scale_at .rotate_at .opacity .transform`
-- Font: `Font::load(path)`, `Font::find(&[..])`, `Font::system_sans(bold)` (bisa ditimpa env `RUSTMOTION_FONT`)
+- Video/efek: `video(..)`, `.start_from .playback_rate .looped`, `.blur .shadow .glow`
+- Font: `Font::load(path)`, `Font::find(&[..])`, `.fallback(&font)`, `Font::system_sans(bold)` (bisa ditimpa env `RUSTMOTION_FONT`)
 
 ## Struktur
 ```
 src/anim.rs     interpolate, Easing, spring
 src/node.rs     pohon scene + builder API
-src/font.rs     font → path vektor (ttf-parser)
+src/font.rs     shaping (rustybuzz) + bidi + fallback → path vektor
 src/render.rs   rasterisasi (tiny-skia)
+src/effects.rs  blur gaussian, tint bayangan
+src/video.rs    decoder video streaming (ffmpeg) + cache
+src/audio.rs    track audio → filter_complex ffmpeg
+src/studio.rs   server preview + src/studio.html (UI)
 src/project.rs  Composition, render paralel → ffmpeg, CLI
 ```
 
 ## Batasan saat ini
-Belum ada: preview studio interaktif, audio, video sebagai layer, blur/shadow, shaping teks kompleks (kerning/RTL).
+- Studio tidak hot-reload kode Rust sendiri (pakai `cargo watch`).
+- Opacity grup dikalikan per elemen (bukan layer), jadi elemen yang tumpang-tindih di dalam grup semi-transparan bisa terlihat saling menembus.
+- Volume audio konstan + fade (belum ada kurva volume per frame).
+- Efek blur dihitung pada layer selebar kanvas, sehingga banyak efek per frame memperlambat render.

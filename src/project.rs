@@ -10,6 +10,7 @@ use std::time::Instant;
 use rayon::prelude::*;
 use tiny_skia::{Pixmap, Transform};
 
+use crate::audio::{self, Audio};
 use crate::node::{Color, Component, Node};
 use crate::render::draw;
 use crate::Ctx;
@@ -24,6 +25,7 @@ pub struct Composition {
     pub duration: i64,
     pub background: Color,
     pub default_props: HashMap<String, String>,
+    pub audio: Vec<Audio>,
     pub component: Component,
 }
 
@@ -44,6 +46,7 @@ impl Composition {
             duration: duration_in_frames,
             background: Color::BLACK,
             default_props: HashMap::new(),
+            audio: Vec::new(),
             component: Arc::new(component),
         }
     }
@@ -59,23 +62,36 @@ impl Composition {
         self
     }
 
+    /// Tambahkan track audio (lihat [`Audio`]).
+    pub fn audio(mut self, a: Audio) -> Self {
+        self.audio.push(a);
+        self
+    }
+
     fn ctx(&self, frame: i64, props: &Arc<HashMap<String, String>>) -> Ctx {
         Ctx { frame, fps: self.fps, width: self.width, height: self.height, duration: self.duration, props: props.clone() }
     }
 
-    fn merged_props(&self, overrides: &HashMap<String, String>) -> Arc<HashMap<String, String>> {
+    pub(crate) fn merged_props(&self, overrides: &HashMap<String, String>) -> Arc<HashMap<String, String>> {
         let mut p = self.default_props.clone();
         p.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
         Arc::new(p)
     }
 
     fn render_with(&self, frame: i64, props: &Arc<HashMap<String, String>>) -> Pixmap {
-        let mut pm = Pixmap::new(self.width, self.height).expect("ukuran kanvas tidak valid");
+        self.render_scaled(frame, props, 1.0)
+    }
+
+    /// Render dengan faktor skala (mis. 0.5 untuk preview yang lebih cepat).
+    pub fn render_scaled(&self, frame: i64, props: &Arc<HashMap<String, String>>, scale: f32) -> Pixmap {
+        let w = ((self.width as f32 * scale).round() as u32).max(1);
+        let h = ((self.height as f32 * scale).round() as u32).max(1);
+        let mut pm = Pixmap::new(w, h).expect("ukuran kanvas tidak valid");
         let bg = self.background;
         pm.fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a));
         let ctx = self.ctx(frame, props);
         let node = (self.component)(&ctx);
-        draw(&node, &mut pm, Transform::identity(), 1.0, &ctx);
+        draw(&node, &mut pm, Transform::from_scale(scale, scale), 1.0, &ctx);
         pm
     }
 
@@ -103,6 +119,32 @@ impl Composition {
         .map(String::from)
         .collect();
         args.extend(["-s".into(), format!("{}x{}", self.width, self.height), "-r".into(), format!("{}", self.fps), "-i".into(), "-".into()]);
+        // Audio: hanya untuk format yang mendukung, dan hanya jika merender dari frame 0
+        // (untuk rentang parsial, audio digeser agar tetap sinkron).
+        let with_audio = ext != "gif" && !self.audio.is_empty();
+        if with_audio {
+            let shifted: Vec<Audio> = self
+                .audio
+                .iter()
+                .cloned()
+                .map(|mut a| {
+                    // Geser ke rentang yang dirender.
+                    let cut = (start - a.from).max(0);
+                    a.trim_start += cut as f32 / self.fps;
+                    a.duration = Some(a.end(self.duration) - a.from - cut);
+                    a.from = (a.from - start).max(0);
+                    a
+                })
+                .collect();
+            let (inputs, filter) = audio::ffmpeg_args(&shifted, self.fps, end - start + 1);
+            if let Some(filter) = filter {
+                args.extend(inputs);
+                args.extend(["-filter_complex".into(), filter, "-map".into(), "0:v".into(), "-map".into(), "[aout]".into()]);
+                let acodec: &[&str] = if ext == "webm" { &["-c:a", "libopus", "-b:a", "160k"] } else { &["-c:a", "aac", "-b:a", "192k"] };
+                args.extend(acodec.iter().map(|s| s.to_string()));
+                args.extend(["-t".into(), format!("{:.4}", (end - start + 1) as f32 / self.fps)]);
+            }
+        }
         let codec: &[&str] = match ext.as_str() {
             "webm" => &["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-pix_fmt", "yuv420p"],
             "gif" => &["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse"],
@@ -186,7 +228,8 @@ Pemakaian:
   <bin> list
   <bin> render <id> [output.mp4|.webm|.gif] [--frames A-B] [--prop k=v]... [--concurrency N]
   <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
-  <bin> all    [folder]            render semua komposisi ke folder (default: out/)";
+  <bin> all    [folder]            render semua komposisi ke folder (default: out/)
+  <bin> studio [--port 3000]       buka preview interaktif di browser";
 
 impl Project {
     pub fn new() -> Self {
@@ -217,6 +260,7 @@ impl Project {
         let mut frames = None;
         let mut frame = 0i64;
         let mut concurrency = None;
+        let mut port = 3000u16;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} butuh nilai"));
@@ -232,6 +276,7 @@ impl Project {
                     frames = Some((s.parse().map_err(|_| "frame awal bukan angka")?, e.parse().map_err(|_| "frame akhir bukan angka")?));
                 }
                 "--frame" => frame = val(a)?.parse().map_err(|_| "--frame bukan angka")?,
+                "--port" => port = val(a)?.parse().map_err(|_| "--port bukan angka")?,
                 "--concurrency" => concurrency = Some(val(a)?.parse().map_err(|_| "--concurrency bukan angka")?),
                 "-h" | "--help" => {
                     println!("{USAGE}");
@@ -282,6 +327,7 @@ impl Project {
                 }
                 Ok(())
             }
+            Some("studio") => crate::studio::serve(self, port),
             Some(other) => Err(format!("perintah tidak dikenal: {other}")),
         }
     }

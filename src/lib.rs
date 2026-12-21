@@ -22,10 +22,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub mod anim;
+pub mod audio;
+pub mod effects;
 pub mod font;
 pub mod node;
 pub mod project;
 pub mod render;
+pub mod studio;
+pub mod video;
 
 pub use tiny_skia;
 
@@ -78,7 +82,10 @@ pub use anim::{
 
 pub mod prelude {
     pub use crate::anim::*;
+    pub use crate::audio::Audio;
+    pub use crate::effects::Effect;
     pub use crate::font::Font;
+    pub use crate::video::Video;
     pub use crate::node::*;
     pub use crate::project::{Composition, Project, RenderOptions};
     pub use crate::Ctx;
