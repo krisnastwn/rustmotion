@@ -30,6 +30,21 @@ impl Color {
     }
 
     /// Parse `#rgb`, `#rrggbb`, atau `#rrggbbaa`. Panik jika formatnya salah.
+    /// Parse `#rgb`, `#rrggbb`, atau `#rrggbbaa` (tanpa panic).
+    pub fn parse(s: &str) -> Option<Self> {
+        let h = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let d = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).ok();
+        Some(match h.len() {
+            3 => Self::rgb(d(0, 1)? * 17, d(1, 1)? * 17, d(2, 1)? * 17),
+            6 => Self::rgb(d(0, 2)?, d(2, 2)?, d(4, 2)?),
+            8 => Self::rgba(d(0, 2)?, d(2, 2)?, d(4, 2)?, d(6, 2)?),
+            _ => return None,
+        })
+    }
+
     pub fn hex(s: &str) -> Self {
         let h = s.trim_start_matches('#');
         let d = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).unwrap_or_else(|_| panic!("warna hex tidak valid: {s}"));
@@ -151,7 +166,7 @@ pub enum Node {
     Time { component: Component, remap: TimeRemap },
     /// Render `component` hanya di rentang `[from, from + duration)`;
     /// frame di dalamnya dimulai dari 0 (seperti `<Sequence>` di Remotion).
-    Sequence { from: i64, duration: Option<i64>, component: Component },
+    Sequence { from: i64, duration: Option<i64>, component: Component, name: Option<Arc<str>> },
 }
 
 // ----------------------------------------------------------------------------
@@ -182,6 +197,16 @@ pub fn arc(cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32) -> Node {
 
 pub fn path(p: tiny_skia::Path) -> Node {
     Node::Shape { shape: Shape::Path(p), fill: Some(Color::WHITE.into()), stroke: None }
+}
+
+/// Path dari atribut `d` SVG, mis. `svg_path("M0 0 L100 0 L50 80 Z")`.
+///
+/// Panic jika `d` tidak valid (pakai [`crate::paths::parse_svg`] untuk menangani error).
+pub fn svg_path(d: &str) -> Node {
+    match crate::paths::parse_svg(d) {
+        Ok(p) => path(p),
+        Err(e) => panic!("{e}"),
+    }
 }
 
 /// Teks; posisi default (0,0), ukuran 48, putih.
@@ -228,12 +253,12 @@ pub fn fill_frame(ctx: &Ctx, paint: impl Into<Paint>) -> Node {
 
 /// `<Sequence from={from} durationInFrames={duration}>`
 pub fn sequence(from: i64, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
-    Node::Sequence { from, duration: Some(duration), component: Arc::new(f) }
+    Node::Sequence { from, duration: Some(duration), component: Arc::new(f), name: None }
 }
 
 /// Sequence tanpa batas akhir.
 pub fn sequence_from(from: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
-    Node::Sequence { from, duration: None, component: Arc::new(f) }
+    Node::Sequence { from, duration: None, component: Arc::new(f), name: None }
 }
 
 /// `<Loop durationInFrames times>`: ulangi `f` setiap `duration` frame
@@ -294,6 +319,14 @@ impl Series {
         self.cursor += duration;
         self
     }
+    /// Seperti [`Series::then`], dengan nama yang tampil di timeline Studio.
+    pub fn then_named(self, name: &str, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
+        let mut s = self.then(duration, f);
+        if let Some(last) = s.items.pop() {
+            s.items.push(last.named(name));
+        }
+        s
+    }
     /// Geser segmen berikutnya (negatif = overlap untuk transisi).
     pub fn offset(mut self, frames: i64) -> Self {
         self.cursor += frames;
@@ -314,6 +347,14 @@ impl Series {
 impl Node {
     fn wrap_group(self, transform: Transform, opacity: f32) -> Node {
         Node::Group { children: vec![self], transform, opacity }
+    }
+
+    /// Beri nama `Sequence` (tampil di timeline Studio).
+    pub fn named(mut self, n: &str) -> Node {
+        if let Node::Sequence { name, .. } = &mut self {
+            *name = Some(Arc::from(n));
+        }
+        self
     }
 
     /// Isi bentuk atau warna teks.
@@ -341,11 +382,37 @@ impl Node {
     }
 
     /// Sudut membulat untuk `rect`.
+    /// Bulatkan sudut: persegi panjang, polygon, bintang, segitiga.
     pub fn radius(mut self, r: f32) -> Node {
-        if let Node::Shape { shape: Shape::Rect { radius, .. }, .. } = &mut self {
-            *radius = r;
+        if let Node::Shape { shape, .. } = &mut self {
+            match shape {
+                Shape::Rect { radius, .. } => *radius = r,
+                Shape::Polygon(pts) => {
+                    if let Some(p) = crate::shapes::rounded_polygon(pts, r) {
+                        *shape = Shape::Path(p);
+                    }
+                }
+                _ => {}
+            }
         }
         self
+    }
+
+    /// Potong outline shape ke rentang progres `[start, end]` (0..1), seperti trim path.
+    pub fn trim(mut self, start: f32, end: f32) -> Node {
+        if let Node::Shape { shape, .. } = &mut self {
+            match crate::render::shape_path(shape).and_then(|p| crate::paths::trim_path(&p, start, end)) {
+                Some(p) => *shape = Shape::Path(p),
+                None => return Node::Empty,
+            }
+        }
+        self
+    }
+
+    /// Gambar outline secara bertahap sampai progres `t` (seperti `evolvePath`).
+    /// Paling cocok dengan `.stroke(...)` dan `.no_fill()`.
+    pub fn evolve(self, t: f32) -> Node {
+        self.trim(0.0, t)
     }
 
     // --- teks ---

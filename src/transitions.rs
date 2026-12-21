@@ -198,7 +198,7 @@ struct Trans {
 
 #[derive(Clone)]
 enum Item {
-    Scene(i64, Component),
+    Scene(i64, Component, Option<String>),
     Transition(Trans),
 }
 
@@ -215,7 +215,13 @@ impl TransitionSeries {
 
     /// Tambah scene berdurasi `duration` frame.
     pub fn then(mut self, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
-        self.items.push(Item::Scene(duration.max(1), Arc::new(f)));
+        self.items.push(Item::Scene(duration.max(1), Arc::new(f), None));
+        self
+    }
+
+    /// Seperti [`TransitionSeries::then`], dengan nama yang tampil di timeline Studio.
+    pub fn then_named(mut self, name: &str, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
+        self.items.push(Item::Scene(duration.max(1), Arc::new(f), Some(name.to_string())));
         self
     }
 
@@ -234,7 +240,7 @@ impl TransitionSeries {
         self.items
             .iter()
             .map(|i| match i {
-                Item::Scene(d, _) => *d,
+                Item::Scene(d, ..) => *d,
                 Item::Transition(t) => -t.duration,
             })
             .sum()
@@ -246,7 +252,7 @@ impl TransitionSeries {
         let mut pending: Option<Trans> = None;
         let n = self.items.len();
         for (idx, item) in self.items.iter().enumerate() {
-            let Item::Scene(dur, comp) = item else { continue };
+            let Item::Scene(dur, comp, name) = item else { continue };
             let incoming = pending.take();
             if let Some(t) = &incoming {
                 cursor -= t.duration;
@@ -260,7 +266,7 @@ impl TransitionSeries {
             }
             let (dur, comp) = (*dur, comp.clone());
             let (inc, out) = (incoming.clone(), outgoing.clone());
-            nodes.push(sequence(cursor, dur, move |ctx| {
+            let seq = sequence(cursor, dur, move |ctx| {
                 let mut node = comp(ctx);
                 if let Some(t) = &inc {
                     if ctx.frame < t.duration {
@@ -276,7 +282,11 @@ impl TransitionSeries {
                     }
                 }
                 node
-            }));
+            });
+            nodes.push(match name {
+                Some(n) => seq.named(n),
+                None => seq,
+            });
             cursor += dur;
             if let Some(t) = outgoing {
                 pending = Some(t);

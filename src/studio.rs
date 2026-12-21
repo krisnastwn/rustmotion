@@ -8,10 +8,11 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::project::{Composition, Project, RenderOptions};
+use crate::project::{Composition, Project, PropKind, RenderOptions};
 
 const PAGE: &str = include_str!("studio.html");
 
@@ -144,47 +145,179 @@ fn json_str(s: &str) -> String {
     o
 }
 
-fn compositions_json(p: &Project) -> String {
-    let comps: Vec<String> = p
-        .compositions
+fn num_or_null(v: Option<f32>) -> String {
+    v.map(|x| format!("{x}")).unwrap_or_else(|| "null".into())
+}
+
+fn schema_json(c: &Composition) -> String {
+    let items: Vec<String> = c
+        .schema
         .iter()
-        .map(|c| {
-            let mut keys: Vec<_> = c.default_props.iter().collect();
-            keys.sort();
-            let props: Vec<String> = keys.iter().map(|(k, v)| format!("{}:{}", json_str(k), json_str(v))).collect();
-            let audio: Vec<String> = c
-                .audio
-                .iter()
-                .map(|a| {
-                    let end = a.audible_end(c.duration, c.fps);
-                    // Volume per frame (termasuk volume_fn) agar preview sama dengan hasil render.
-                    let vols: Vec<String> = (0..(end - a.from).max(0)).map(|f| format!("{:.4}", a.volume_at(f))).collect();
-                    format!(
-                        "{{\"path\":{},\"from\":{},\"end\":{},\"trimStart\":{},\"fadeIn\":{},\"fadeOut\":{},\"loop\":{},\"volumes\":[{}]}}",
-                        json_str(&a.path),
-                        a.from,
-                        end,
-                        a.trim_start,
-                        a.fade_in,
-                        a.fade_out,
-                        a.looped,
-                        vols.join(",")
-                    )
-                })
-                .collect();
+        .map(|s| {
+            let kind = match &s.kind {
+                PropKind::Text => "\"kind\":\"text\"".to_string(),
+                PropKind::Number { min, max, step } => {
+                    format!("\"kind\":\"number\",\"min\":{},\"max\":{},\"step\":{step}", num_or_null(*min), num_or_null(*max))
+                }
+                PropKind::Color => "\"kind\":\"color\"".into(),
+                PropKind::Select(o) => format!("\"kind\":\"select\",\"options\":[{}]", o.iter().map(|x| json_str(x)).collect::<Vec<_>>().join(",")),
+                PropKind::Bool => "\"kind\":\"bool\"".into(),
+            };
+            format!("{{\"key\":{},\"default\":{},{kind}}}", json_str(&s.key), json_str(&s.default))
+        })
+        .collect();
+    format!("[{}]", items.join(","))
+}
+
+/// JSON satu komposisi dengan metadata hasil `resolve(props)`.
+fn comp_json(orig: &Composition, overrides: &HashMap<String, String>) -> String {
+    let (c, error) = match orig.resolve(overrides) {
+        Ok((c, _)) => (c, None),
+        Err(e) => (orig.clone(), Some(e)),
+    };
+    let audio: Vec<String> = c
+        .audio
+        .iter()
+        .map(|a| {
+            let end = a.audible_end(c.duration, c.fps);
+            // Volume per frame (termasuk volume_fn) agar preview sama dengan hasil render.
+            let vols: Vec<String> = (0..(end - a.from).max(0)).map(|f| format!("{:.4}", a.volume_at(f))).collect();
             format!(
-                "{{\"id\":{},\"width\":{},\"height\":{},\"fps\":{},\"duration\":{},\"props\":{{{}}},\"audio\":[{}]}}",
-                json_str(&c.id),
-                c.width,
-                c.height,
-                c.fps,
-                c.duration,
-                props.join(","),
-                audio.join(",")
+                "{{\"path\":{},\"from\":{},\"end\":{},\"trimStart\":{},\"fadeIn\":{},\"fadeOut\":{},\"loop\":{},\"volumes\":[{}]}}",
+                json_str(&a.path),
+                a.from,
+                end,
+                a.trim_start,
+                a.fade_in,
+                a.fade_out,
+                a.looped,
+                vols.join(",")
             )
         })
         .collect();
+    format!(
+        "{{\"id\":{},\"width\":{},\"height\":{},\"fps\":{},\"duration\":{},\"schema\":{},\"audio\":[{}],\"error\":{}}}",
+        json_str(&c.id),
+        c.width,
+        c.height,
+        c.fps,
+        c.duration,
+        schema_json(orig),
+        audio.join(","),
+        error.map(|e| json_str(&e)).unwrap_or_else(|| "null".into())
+    )
+}
+
+fn compositions_json(p: &Project) -> String {
+    let comps: Vec<String> = p.compositions.iter().map(|c| comp_json(c, &HashMap::new())).collect();
     format!("[{}]", comps.join(","))
+}
+
+fn timeline_json(c: &Composition, overrides: &HashMap<String, String>) -> Result<String, String> {
+    let (c, props) = c.resolve(overrides)?;
+    let rows: Vec<String> = crate::timeline::collect(&c, &props)
+        .iter()
+        .map(|s| {
+            format!(
+                "{{\"name\":{},\"from\":{},\"duration\":{},\"depth\":{}}}",
+                s.name.as_deref().map(json_str).unwrap_or_else(|| "null".into()),
+                s.from,
+                s.duration,
+                s.depth
+            )
+        })
+        .collect();
+    Ok(format!("[{}]", rows.join(",")))
+}
+
+// ----------------------------------------------------------------------------
+// Job render di background
+// ----------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Job {
+    comp: String,
+    output: String,
+    state: &'static str, // running | done | error | cancelled
+    done: i64,
+    total: i64,
+    fps: f32,
+    seconds: f32,
+    error: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn jobs() -> &'static Mutex<HashMap<u64, Job>> {
+    static JOBS: OnceLock<Mutex<HashMap<u64, Job>>> = OnceLock::new();
+    JOBS.get_or_init(Default::default)
+}
+
+fn job_json(id: u64, j: &Job) -> String {
+    format!(
+        "{{\"id\":{id},\"comp\":{},\"output\":{},\"state\":\"{}\",\"done\":{},\"total\":{},\"fps\":{:.1},\"seconds\":{:.2},\"error\":{}}}",
+        json_str(&j.comp),
+        json_str(&j.output),
+        j.state,
+        j.done,
+        j.total,
+        j.fps,
+        j.seconds,
+        j.error.as_deref().map(json_str).unwrap_or_else(|| "null".into())
+    )
+}
+
+/// Mulai render di thread terpisah; kembalikan id job.
+fn start_job(orig: &Composition, fmt: &str, overrides: HashMap<String, String>) -> Result<u64, String> {
+    static NEXT: OnceLock<Mutex<u64>> = OnceLock::new();
+    // Resolve dulu supaya error props langsung dilaporkan.
+    let (c, _) = orig.resolve(&overrides)?;
+    // PNG = deretan gambar di folder out/<id>/.
+    let out = if fmt == "png" { format!("out/{}/", c.id) } else { format!("out/{}.{fmt}", c.id) };
+    std::fs::create_dir_all("out").map_err(|e| e.to_string())?;
+    let id = {
+        let mut n = NEXT.get_or_init(|| Mutex::new(1)).lock().unwrap();
+        *n += 1;
+        *n - 1
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let total = if fmt == "mp3" || fmt == "wav" { 1 } else { c.duration };
+    let job = Job { comp: c.id.clone(), output: out.clone(), state: "running", done: 0, total, fps: 0.0, seconds: 0.0, error: None, cancel: cancel.clone() };
+    jobs().lock().unwrap().insert(id, job);
+    println!("  studio: merender {} → {out} (job {id})", c.id);
+    let orig = orig.clone();
+    std::thread::spawn(move || {
+        let t0 = Instant::now();
+        let opts = RenderOptions { props: overrides, quiet: true, cancel: Some(cancel.clone()), ..RenderOptions::new(&out) }.on_progress(move |p| {
+            if let Some(j) = jobs().lock().unwrap().get_mut(&id) {
+                (j.done, j.total, j.fps) = (p.done, p.total, p.fps);
+                j.seconds = t0.elapsed().as_secs_f32();
+            }
+        });
+        let r = orig.render_video(&opts);
+        let mut all = jobs().lock().unwrap();
+        if let Some(j) = all.get_mut(&id) {
+            j.seconds = t0.elapsed().as_secs_f32();
+            match r {
+                Ok(()) => {
+                    j.state = "done";
+                    j.done = j.total;
+                    j.output = std::fs::canonicalize(&j.output).map(|p| p.display().to_string()).unwrap_or(j.output.clone());
+                }
+                Err(_) if j.cancel.load(Ordering::Relaxed) => {
+                    j.state = "cancelled";
+                    // Hapus file video setengah jadi (deretan PNG dibiarkan).
+                    if Path::new(&j.output).is_file() {
+                        let _ = std::fs::remove_file(&j.output);
+                    }
+                }
+                Err(e) => {
+                    j.state = "error";
+                    j.error = Some(e);
+                }
+            }
+        }
+    });
+    Ok(id)
 }
 
 /// Props dari query `p.<key>=<value>`.
@@ -226,15 +359,26 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
             respond(&mut stream, "200 OK", "application/json", "", body.as_bytes())
         }
         ("GET", "/api/compositions") => respond(&mut stream, "200 OK", "application/json", "", compositions_json(project).as_bytes()),
+        ("GET", "/api/meta") => match find(project, &req.query) {
+            Ok(c) => respond(&mut stream, "200 OK", "application/json", "", comp_json(c, &props_from(&req.query)).as_bytes()),
+            Err(e) => err(&mut stream, "404 Not Found", e),
+        },
+        ("GET", "/api/timeline") => match find(project, &req.query).and_then(|c| timeline_json(c, &props_from(&req.query))) {
+            Ok(j) => respond(&mut stream, "200 OK", "application/json", "", j.as_bytes()),
+            Err(e) => err(&mut stream, "400 Bad Request", e),
+        },
         ("GET", "/frame") => {
             let c = match find(project, &req.query) {
                 Ok(c) => c,
                 Err(e) => return err(&mut stream, "404 Not Found", e),
             };
+            let t0 = Instant::now();
+            let (c, props) = match c.resolve(&props_from(&req.query)) {
+                Ok(r) => r,
+                Err(e) => return err(&mut stream, "400 Bad Request", e),
+            };
             let frame: i64 = req.query.get("frame").and_then(|f| f.parse().ok()).unwrap_or(0).clamp(0, c.duration - 1);
             let scale: f32 = req.query.get("scale").and_then(|f| f.parse().ok()).unwrap_or(0.5f32).clamp(0.05, 2.0);
-            let props = c.merged_props(&props_from(&req.query));
-            let t0 = Instant::now();
             let pm = c.render_scaled(frame, &props, scale);
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
             match pm.encode_png() {
@@ -248,6 +392,7 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
                 Err(e) => return err(&mut stream, "404 Not Found", e),
             };
             let i: usize = req.query.get("i").and_then(|f| f.parse().ok()).unwrap_or(usize::MAX);
+            let c = c.resolve(&props_from(&req.query)).map(|r| r.0).unwrap_or_else(|_| c.clone());
             let Some(a) = c.audio.get(i) else { return err(&mut stream, "404 Not Found", "track tidak ada".into()) };
             let data = match std::fs::read(&a.path) {
                 Ok(d) => d,
@@ -272,19 +417,26 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
             };
             let fmt = req.query.get("format").map(String::as_str).unwrap_or("mp4");
             let fmt = if ["mp4", "mov", "webm", "gif", "png", "mp3", "wav"].contains(&fmt) { fmt } else { "mp4" };
-            // PNG = deretan gambar di folder out/<id>/.
-            let out = if fmt == "png" { format!("out/{}/", c.id) } else { format!("out/{}.{fmt}", c.id) };
-            let _ = std::fs::create_dir_all("out");
-            let t0 = Instant::now();
-            let opts = RenderOptions { props: props_from(&req.query), quiet: true, ..RenderOptions::new(&out) };
-            println!("  studio: merender {} → {out}", c.id);
-            match c.render_video(&opts) {
-                Ok(()) => {
-                    let abs = std::fs::canonicalize(&out).map(|p| p.display().to_string()).unwrap_or(out);
-                    let body = format!("{{\"ok\":true,\"path\":{},\"seconds\":{:.2}}}", json_str(&abs), t0.elapsed().as_secs_f32());
-                    respond(&mut stream, "200 OK", "application/json", "", body.as_bytes())
+            match start_job(c, fmt, props_from(&req.query)) {
+                Ok(id) => respond(&mut stream, "200 OK", "application/json", "", format!("{{\"ok\":true,\"job\":{id}}}").as_bytes()),
+                Err(e) => respond(&mut stream, "400 Bad Request", "application/json", "", format!("{{\"ok\":false,\"error\":{}}}", json_str(&e)).as_bytes()),
+            }
+        }
+        ("GET", "/api/jobs") => {
+            let all = jobs().lock().unwrap();
+            let mut ids: Vec<_> = all.keys().copied().collect();
+            ids.sort_unstable_by(|a, b| b.cmp(a));
+            let body: Vec<String> = ids.iter().map(|id| job_json(*id, &all[id])).collect();
+            respond(&mut stream, "200 OK", "application/json", "", format!("[{}]", body.join(",")).as_bytes())
+        }
+        ("POST", "/api/jobs/cancel") => {
+            let id: u64 = req.query.get("job").and_then(|j| j.parse().ok()).unwrap_or(0);
+            match jobs().lock().unwrap().get(&id) {
+                Some(j) => {
+                    j.cancel.store(true, Ordering::Relaxed);
+                    respond(&mut stream, "200 OK", "application/json", "", b"{\"ok\":true}")
                 }
-                Err(e) => respond(&mut stream, "500 Internal Server Error", "application/json", "", format!("{{\"ok\":false,\"error\":{}}}", json_str(&e)).as_bytes()),
+                None => err(&mut stream, "404 Not Found", "job tidak ada".into()),
             }
         }
         _ => err(&mut stream, "404 Not Found", "tidak ditemukan".into()),

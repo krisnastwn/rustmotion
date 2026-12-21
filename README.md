@@ -14,7 +14,11 @@ Frame dirender paralel (rayon + tiny-skia) lalu di-encode oleh **ffmpeg**.
 | `<Series>`                             | `Series::new().then(dur, …).then(dur, …).build()`   |
 | `<AbsoluteFill>`                       | `fill_frame(ctx, paint)`                            |
 | `<Img>`                                | `image(&load_png("a.png")?, x, y, w, h)`            |
-| input props                            | `.prop("k", "default")` + `--prop k=v` → `ctx.prop("k")` |
+| input props + skema Zod                | `.prop("k", "teks")`, `.prop_number(..)`, `.prop_color(..)`, `.prop_select(..)`, `.prop_bool(..)` + `--prop k=v` → `ctx.prop_f32("k")`, `ctx.prop_color(..)`, … |
+| `calculateMetadata()`                  | `.calculate_metadata(\|mut m\| { m.duration = m.seconds(m.prop_f32("detik")); m })` |
+| `@remotion/shapes`                     | `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse` (+ `.radius(r)` untuk sudut bulat) |
+| `@remotion/paths`                      | `svg_path("M0 0 L…")`, `.evolve(t)`, `.trim(a, b)`, `PathMeasure` (`length`, `point_at`), `interpolate_path(a, b, t)` |
+| `@remotion/captions`, SRT              | `captions::load("a.srt")` (SRT/VTT/JSON), `caption_pages`, `tiktok_pages`, `captions_at(..)`, `subtitle_at(..)` |
 | `npx remotion render` / `still`        | `cargo run -- render <id>` / `still <id> --frame N` |
 | Remotion Studio                        | `cargo run -- studio` → http://localhost:3000       |
 | `<Audio>`                              | `.audio(Audio::new("a.mp3").from(30).volume(0.8).fade_out(1.0))` |
@@ -40,7 +44,9 @@ cargo run --release --example showcase -- list
 cargo run --release --example showcase -- render Intro out/intro.mp4
 cargo run --release --example showcase -- render Intro out/intro.gif --frames 0-99
 cargo run --release --example showcase -- still Intro --frame 150
-cargo run --release --example showcase -- render Counter --prop title="Pengunjung" --prop target=9876
+cargo run --release --example showcase -- render Counter --prop title="Pengunjung" --prop target=9876 --prop detik=6 --prop tema=laut
+cargo run --release --example showcase -- render Bentuk out/bentuk.mp4  # shapes, evolve path, morph
+cargo run --release --example showcase -- render Caption out/caption.mp4 # subtitle gaya TikTok + emoji
 cargo run --release --example showcase -- render Fitur out/fitur.mp4   # video + audio + blur + RTL
 cargo run --release --example showcase -- studio                       # preview di browser
 ```
@@ -93,8 +99,13 @@ fn main() {
 `<bin> studio [--port 3000]` membuka preview interaktif di browser:
 - daftar komposisi, play/pause real-time dengan prefetch frame, scrub timeline, loop, langkah per frame
 - audio diputar sinkron (termasuk fade & volume), track audio terlihat di timeline
-- edit props langsung (preview ter-update), pilih kualitas 25/50/100%
-- tombol **Render** ke `out/<id>.mp4|webm|gif`
+- **timeline Sequence**: setiap `Sequence` (termasuk `Series`/`TransitionSeries`, bertingkat) tampil
+  sebagai bar; beri nama dengan `.named("Intro")` atau `.then_named("Intro", 60, ..)`; klik untuk lompat
+- edit props dengan kontrol sesuai jenisnya (slider angka, pemilih warna, dropdown, checkbox);
+  `calculate_metadata` dihitung ulang sehingga durasi/ukuran ikut berubah; props tidak valid ditandai
+- pilih kualitas 25/50/100%
+- tombol **Render** (mp4/mov/webm/gif/PNG/mp3/wav) berjalan di background dengan **progress bar**,
+  fps, dan tombol **Batal**
 - pintasan: Spasi, ←/→ (Shift = 10 frame), Home/End, L (loop), M (mute)
 
 **Hot reload**: jalankan dari folder proyek; Studio memantau `src/`, `examples/`, `assets/`, dan
@@ -145,6 +156,61 @@ urutan bidi (RTL/LTR campuran) via **unicode-bidi**. Font punya rantai fallback:
 `Font::load("a.ttf")?.fallback(&Font::load("noto-arabic.ttf")?)`. `Font::system_sans` otomatis
 menambahkan fallback berjangkauan luas (DejaVu/Noto) bila ada.
 
+### Emoji berwarna
+Emoji berwarna digambar langsung dari font emoji sistem (Noto Color Emoji / Apple Color Emoji
+sebagai bitmap CBDT/sbix, Segoe UI Emoji sebagai layer COLR). `Font::system_sans` menambahkannya
+otomatis; untuk font lain: `font.fallback(&Font::emoji()?)`. Urutan ZWJ (👨‍👩‍👧), bendera (🇮🇩),
+keycap (1️⃣), dan variation selector (❤️) ditangani lewat shaping.
+
+## Props & `calculate_metadata`
+```rust
+Composition::new("Counter", 1080, 1080, 30.0, 120, |ctx| {
+    let target = ctx.prop_f32("target");      // angka
+    let warna = ctx.prop_color("warna");      // Color
+    let tema = ctx.prop_or("tema", "hutan");  // pilihan
+    let emoji = ctx.prop_bool("emoji");       // bool
+    // …
+})
+.prop("title", "Total Pengguna")
+.prop_number("target", 12345.0, Some(0.0), Some(1_000_000.0))
+.prop_number("detik", 4.0, Some(2.0), Some(10.0))
+.prop_color("warna", "#86efac")
+.prop_select("tema", "hutan", &["hutan", "laut", "senja"])
+.prop_bool("emoji", true)
+// Durasi, ukuran, fps, props, bahkan audio bisa dihitung dari props:
+.calculate_metadata(|mut m| {
+    m.duration = m.seconds(m.prop_f32("detik"));
+    m
+})
+```
+Props divalidasi sebelum render (`--prop target=abc` → error yang jelas). `list` menampilkan skema
+props setiap komposisi. `Composition::resolve(&props)` memberi komposisi dengan metadata final.
+
+## Paths & shapes
+```rust
+star(cx, cy, 5, 70.0, 30.0).radius(6.0).fill(oranye)          // bentuk siap pakai
+pie(cx, cy, 66.0, progres)                                     // juring / progress
+svg_path("M10 80 C 40 10, 65 10, 95 80 S 150 150, 180 80")     // path SVG lengkap (M L H V C S Q T A Z)
+    .no_fill().stroke(Color::WHITE, 4.0).evolve(t)             // "menggambar" garis
+let m = PathMeasure::new(&p);                                   // ukur path
+let pt = m.point_at_progress(t);                                // posisi + sudut (pt.angle)
+interpolate_path(&bintang, &hati, t)                           // morph antar bentuk
+```
+
+## Caption & subtitle
+```rust
+use rustmotion::captions::*;
+let caps = load("subtitle.srt")?;                  // juga .vtt dan JSON Caption[] Remotion/Whisper
+let pages = caption_pages(&caps, 3);               // maks 3 kata per halaman, per kalimat
+// atau, untuk timing per kata (Whisper): tiktok_pages(&words, 1200.0)
+let style = CaptionStyle { size: 76.0, highlight: Color::hex("#facc15"), ..Default::default() };
+// di dalam komponen:
+captions_at(&pages, ctx.time() as f64 * 1000.0, &font, &style, cx, cy)   // kata aktif disorot + pop
+subtitle_at(&caps, ms, &font, &style, cx, cy)                            // subtitle klasik
+```
+`to_srt` / `to_vtt` untuk menulis balik; `split_words` membagi kalimat jadi kata dengan timing
+sebanding panjang kata.
+
 ## Transisi
 ```rust
 let s = TransitionSeries::new()
@@ -179,20 +245,24 @@ let wave  = musik.waveform(ctx.global_frame, ctx.fps, 160, 0.08);
 dipakai di dalam `Sequence`/transisi.
 
 ## Primitif
-- Bentuk: `rect` (+ `.radius`), `circle`, `line`, `polygon`, `arc`, `path`
+- Bentuk: `rect` (+ `.radius`), `circle`, `line`, `polygon`, `arc`, `path`, `svg_path`, `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse`; `.trim(a, b)`, `.evolve(t)`
 - Teks: `text(s, &font)` + `.size .at .align .line_height .letter_spacing .max_chars` (efek mesin ketik), multi-baris dengan `\n`
 - Paint: `Color` (`hex`, `with_alpha`, `mix`), `Paint::linear`, `Paint::radial`
 - Modifier (berlaku sesuai urutan panggil): `.fill .stroke .translate .scale_at .rotate_at .opacity .transform`
 - Video/efek: `video(..)`, `.start_from .playback_rate .looped`, `.blur .shadow .glow`, filter warna, `.blend`
 - Mask: `.clip_rect .clip_circle .clip_path .mask .mask_inverted`
-- Waktu: `sequence`, `Series`, `TransitionSeries`, `loop_sequence`, `freeze`
+- Waktu: `sequence` (+ `.named("..")`), `Series`, `TransitionSeries` (+ `then_named`), `loop_sequence`, `freeze`
 - Font: `Font::load(path)`, `Font::find(&[..])`, `.fallback(&font)`, `Font::system_sans(bold)` (bisa ditimpa env `RUSTMOTION_FONT`)
 
 ## Struktur
 ```
 src/anim.rs     interpolate, Easing, spring
 src/node.rs     pohon scene + builder API
-src/font.rs     shaping (rustybuzz) + bidi + fallback → path vektor
+src/font.rs     shaping (rustybuzz) + bidi + fallback → path vektor + emoji berwarna
+src/paths.rs    parser path SVG, PathMeasure, trim/evolve, morph
+src/shapes.rs   star, polygon, triangle, pie, heart, ellipse, sudut bulat
+src/captions.rs SRT/VTT/JSON, halaman kata, render caption
+src/timeline.rs pengumpul Sequence untuk timeline Studio
 src/render.rs   rasterisasi (tiny-skia)
 src/effects.rs  blur gaussian, bayangan, matriks warna, proyeksi 3D + warp
 src/transitions.rs TransitionSeries + presentasi
@@ -201,10 +271,12 @@ src/audio_viz.rs decode audio, FFT spektrum, waveform, RMS
 src/video.rs    decoder video streaming (ffmpeg) + cache
 src/audio.rs    track audio → filter_complex ffmpeg
 src/studio.rs   server preview + src/studio.html (UI)
-src/project.rs  Composition, render paralel → ffmpeg, CLI
+src/project.rs  Composition, props bertipe, calculate_metadata, render paralel → ffmpeg, CLI
 ```
 
 ## Catatan
 - Hot reload membangun ulang binary yang sedang berjalan; di Windows file .exe yang sedang dipakai
   tidak bisa ditimpa, jadi gunakan `--build` dengan `--target-dir` lain bila perlu.
 - Blur penuh-kanvas dengan sigma besar tetap paling mahal; sebisa mungkin batasi ke elemen kecil.
+- Gradien di emoji COLRv1 didekati dengan warna rata-rata; emoji bitmap (Noto/Apple) tampil persis.
+- `calculate_metadata` dipanggil Studio setiap props berubah — buat tetap cepat (cache bila perlu).

@@ -2,7 +2,9 @@
 //!   cargo run --release --example showcase -- list
 //!   cargo run --release --example showcase -- render Intro out/intro.mp4
 //!   cargo run --release --example showcase -- still Intro --frame 45
-//!   cargo run --release --example showcase -- render Counter --prop title="Pengunjung" --prop target=9876
+//!   cargo run --release --example showcase -- render Counter --prop title="Pengunjung" --prop target=9876 --prop detik=6 --prop tema=laut
+//!   cargo run --release --example showcase -- render Bentuk out/bentuk.mp4
+//!   cargo run --release --example showcase -- render Caption out/caption.mp4 --prop gaya=subtitle
 //!   cargo run --release --example showcase -- render Fitur out/fitur.mp4
 //!   cargo run --release --example showcase -- render Paket out/paket.mp4
 //!   cargo run --release --example showcase -- render Overlay out/overlay.mov     # ProRes 4444 transparan
@@ -131,16 +133,168 @@ fn scene_outro(ctx: &Ctx, bold: &Font, mono: &Font) -> Node {
 
 fn counter(ctx: &Ctx, bold: &Font, regular: &Font) -> Node {
     let (cx, cy) = ctx.center();
-    let target: f32 = ctx.prop_or("target", "1000").parse().unwrap_or(1000.0);
-    let v = interpolate_with(ctx.f(), &[0.0, 75.0], &[0.0, target], InterpolateOptions::clamp().easing(Easing::EaseOut));
+    // Props bertipe: sudah divalidasi sebelum render (angka, warna, pilihan, bool).
+    let target = ctx.prop_f32("target");
+    let accent = ctx.prop_color("warna");
+    let (inner, outer) = match ctx.prop_or("tema", "hutan") {
+        "laut" => ("#0c4a6e", "#020617"),
+        "senja" => ("#7c2d12", "#1c0a03"),
+        _ => ("#14532d", "#020617"),
+    };
+    // Durasi komposisi dihitung dari prop "detik" (lihat calculate_metadata di main).
+    let end = (ctx.duration - 45).max(15) as f32;
+    let v = interpolate_with(ctx.f(), &[0.0, end], &[0.0, target], InterpolateOptions::clamp().easing(Easing::EaseOut));
     // Saat hitungan selesai, angka "memantul" dari 1.25x kembali ke 1x.
-    let pop = spring(ctx.f() - 75.0, ctx.fps, SpringConfig::bouncy());
-    let scale = if ctx.frame < 75 { 1.0 } else { interpolate(pop, &[0.0, 1.0], &[1.25, 1.0]) };
-    group([
-        fill_frame(ctx, Paint::radial((cx, cy), 700.0, &[(0.0, Color::hex("#14532d")), (1.0, Color::hex("#020617"))])),
-        text(ctx.prop_or("title", "Total"), regular).size(44.0).align(Align::Center).at(cx, cy - 140.0).fill(Color::hex("#86efac")),
+    let pop = spring(ctx.f() - end, ctx.fps, SpringConfig::bouncy());
+    let scale = if ctx.f() < end { 1.0 } else { interpolate(pop, &[0.0, 1.0], &[1.25, 1.0]) };
+    let mut layers = vec![
+        fill_frame(ctx, Paint::radial((cx, cy), 700.0, &[(0.0, Color::hex(inner)), (1.0, Color::hex(outer))])),
+        text(ctx.prop_or("title", "Total"), regular).size(44.0).align(Align::Center).at(cx, cy - 140.0).fill(accent),
         text(format!("{}", v.round() as i64), bold).size(180.0).align(Align::Center).at(cx, cy - 80.0).scale_at(scale, cx, cy + 10.0),
+    ];
+    if ctx.prop_bool("emoji") && ctx.f() >= end {
+        let s = spring(ctx.f() - end - 4.0, ctx.fps, SpringConfig::bouncy());
+        layers.push(text("🎉 🚀 🎉", bold).size(96.0).align(Align::Center).at(cx, cy + 150.0).scale_at(s, cx, cy + 200.0));
+    }
+    group(layers)
+}
+
+// ---------------------------------------------------------------------------
+// Komposisi "Bentuk": shapes, path SVG, evolve, morph, ikut lintasan
+// ---------------------------------------------------------------------------
+
+const SIGNATURE: &str = "M60 120 C 90 20 130 20 120 90 S 160 160 190 80 Q 210 30 230 90 T 280 90 \
+    C 300 140 330 40 350 90 A 30 30 0 1 0 410 90 L 440 60";
+
+fn scene_shapes(ctx: &Ctx, bold: &Font, regular: &Font) -> Node {
+    let f = ctx.f();
+    let (cx, _) = ctx.center();
+    let ease = |a: f32, b: f32| interpolate_with(f, &[a, b], &[0.0, 1.0], InterpolateOptions::clamp().easing(Easing::EaseInOut));
+    let pop = |delay: f32| spring(f - delay, ctx.fps, SpringConfig { damping: 12.0, ..Default::default() });
+
+    // 1) Galeri bentuk siap pakai, muncul satu per satu dengan pegas.
+    let accent = [Color::hex("#f97316"), Color::hex("#38bdf8"), Color::hex("#a78bfa"), Color::hex("#f472b6"), Color::hex("#4ade80"), Color::hex("#facc15")];
+    let y = 250.0;
+    let xs = [130.0, 310.0, 490.0, 670.0, 850.0, 1040.0];
+    let shapes = [
+        star(xs[0], y, 5, 70.0, 30.0).radius(6.0),
+        regular_polygon(xs[1], y, 66.0, 6).radius(12.0),
+        triangle(xs[2], y + 8.0, 130.0, Pointing::Up).radius(14.0),
+        heart(xs[3], y, 130.0),
+        ellipse(xs[4], y, 80.0, 50.0),
+        pie(xs[5], y, 66.0, ease(10.0, 110.0)),
+    ];
+    let names = ["star", "regular_polygon", "triangle", "heart", "ellipse", "pie"];
+    let gallery: Vec<Node> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(i, sh)| {
+            let s = pop(i as f32 * 5.0);
+            let rot = noise2d("rot", i as f32, f * 0.01) * 20.0;
+            group([
+                sh.fill(accent[i]).rotate_at(rot, xs[i], y).scale_at(s, xs[i], y),
+                text(names[i], regular).size(18.0).align(Align::Center).at(xs[i], y + 95.0).fill(Color::hex("#94a3b8")).opacity(s.min(1.0)),
+            ])
+        })
+        .collect();
+
+    // 2) Tanda tangan dari path SVG yang "digambar" (evolve) + pena yang mengikuti lintasan.
+    let sig = parse_svg(SIGNATURE).expect("path SVG");
+    let sig = sig.transform(tiny_skia::Transform::from_row(1.35, 0.0, 0.0, 1.35, 20.0, 360.0)).unwrap();
+    let t = ease(20.0, 110.0);
+    let m = PathMeasure::new(&sig);
+    let pen = m.point_at_progress(t);
+    let signature = group([
+        path(sig.clone()).no_fill().stroke(Color::hex("#ffffff").with_alpha(0.12), 3.0),
+        path(sig).no_fill().stroke(Color::hex("#fdba74"), 5.0).evolve(t),
+        // Panah kecil diputar sesuai arah garis singgung.
+        triangle(pen.x, pen.y, 22.0, Pointing::Right).fill(Color::WHITE).rotate_at(pen.angle, pen.x, pen.y).opacity(if t > 0.0 && t < 1.0 { 1.0 } else { 0.0 }),
+    ]);
+
+    // 3) Morph: bintang → lingkaran → hati → bintang.
+    let (mx, my) = (1000.0, 540.0);
+    let shape_path = |n: Node| match n {
+        Node::Shape { shape: rustmotion::node::Shape::Path(p), .. } => p,
+        Node::Shape { shape: rustmotion::node::Shape::Polygon(pts), .. } => {
+            let mut pb = tiny_skia::PathBuilder::new();
+            pb.move_to(pts[0].0, pts[0].1);
+            pts[1..].iter().for_each(|p| pb.line_to(p.0, p.1));
+            pb.close();
+            pb.finish().unwrap()
+        }
+        _ => unreachable!(),
+    };
+    let forms = [
+        shape_path(star(mx, my, 5, 110.0, 45.0)),
+        tiny_skia::PathBuilder::from_circle(mx, my, 90.0).unwrap(),
+        shape_path(heart(mx, my, 200.0)),
+    ];
+    let cycle = 50.0;
+    let k = (f / cycle).floor() as usize;
+    let local = interpolate_with(f % cycle, &[20.0, 45.0], &[0.0, 1.0], InterpolateOptions::clamp().easing(Easing::EaseInOut));
+    let (a, b) = (&forms[k % 3], &forms[(k + 1) % 3]);
+    let morph_color = interpolate_colors(local, &[0.0, 1.0], &[accent[k % 3], accent[(k + 1) % 3]]);
+    let morph = interpolate_path(a, b, local).map(path).unwrap_or_default().fill(morph_color).shadow(Color::rgba(0, 0, 0, 160), 20.0, 0.0, 12.0);
+
+    group([
+        scene_bg(ctx, "#0b1020", "#1e1b4b"),
+        text("Paths & Shapes", bold).size(54.0).align(Align::Center).at(cx, 50.0),
+        group(gallery),
+        text("evolve_path · point_at_length", regular).size(20.0).at(110.0, 640.0).fill(Color::hex("#94a3b8")),
+        signature,
+        text("interpolate_path (morph)", regular).size(20.0).align(Align::Center).at(mx, 670.0).fill(Color::hex("#94a3b8")),
+        morph,
     ])
+}
+
+// ---------------------------------------------------------------------------
+// Komposisi "Caption": subtitle SRT → kata per kata gaya TikTok
+// ---------------------------------------------------------------------------
+
+const SRT: &str = "1
+00:00:00,300 --> 00:00:02,200
+Bikin video pakai kode Rust 🦀
+
+2
+00:00:02,400 --> 00:00:04,600
+Subtitle dari file SRT, kata demi kata
+
+3
+00:00:04,800 --> 00:00:07,000
+lengkap dengan emoji berwarna 🎬✨
+
+4
+00:00:07,200 --> 00:00:09,000
+Render langsung ke MP4 🚀
+";
+
+fn scene_captions(ctx: &Ctx, clip: &Video, pages: &[CaptionPage], caps: &[Caption], bold: &Font) -> Node {
+    let (w, h) = (ctx.width as f32, ctx.height as f32);
+    let ms = ctx.time() as f64 * 1000.0;
+    let highlight = ctx.prop_color("warna");
+    let backdrop = group([
+        video(clip, -200.0, 0.0, h * 16.0 / 9.0, h).looped().blur(6.0),
+        fill_frame(ctx, Paint::linear((0.0, 0.0), (0.0, h), &[(0.0, Color::rgba(2, 6, 23, 60)), (1.0, Color::rgba(2, 6, 23, 230))])),
+    ]);
+    let cap = match ctx.prop_or("gaya", "tiktok") {
+        "subtitle" => {
+            let style = CaptionStyle { size: 46.0, max_width: w - 120.0, background: Some(Color::rgba(0, 0, 0, 170)), shadow: None, ..Default::default() };
+            rustmotion::captions::subtitle_at(caps, ms, bold, &style, w / 2.0, h - 200.0)
+        }
+        _ => {
+            let style = CaptionStyle {
+                size: 76.0,
+                highlight,
+                highlight_bg: Some(Color::hex("#0f172a").with_alpha(0.9)),
+                max_width: w - 140.0,
+                upcoming_opacity: 0.55,
+                uppercase: ctx.prop_bool("kapital"),
+                ..Default::default()
+            };
+            rustmotion::captions::captions_at(pages, ms, bold, &style, w / 2.0, h * 0.68)
+        }
+    };
+    group([backdrop, cap])
 }
 
 /// Buat aset demo (video uji + musik + efek suara) dengan ffmpeg jika belum ada.
@@ -428,9 +582,9 @@ fn main() {
 
     let (b1, r1, b2, r2, b3, m3) = (bold.clone(), regular.clone(), bold.clone(), regular.clone(), bold.clone(), mono);
     let series = Series::new()
-        .then(100, move |ctx| scene_logo(ctx, &b1, &r1))
-        .then(90, move |ctx| scene_chart(ctx, &b2, &r2))
-        .then(110, move |ctx| scene_outro(ctx, &b3, &m3));
+        .then_named("Logo", 100, move |ctx| scene_logo(ctx, &b1, &r1))
+        .then_named("Grafik", 90, move |ctx| scene_chart(ctx, &b2, &r2))
+        .then_named("Penutup", 110, move |ctx| scene_outro(ctx, &b3, &m3));
     let total = series.total();
     let series = series.build();
 
@@ -447,15 +601,15 @@ fn main() {
         let (b4, r4, m4) = (bold.clone(), regular.clone(), beat_data.clone());
         let (b5, r5) = (bold.clone(), regular.clone());
         TransitionSeries::new()
-            .then(80, move |ctx| p_text(ctx, &b, &r))
+            .then_named("Teks", 80, move |ctx| p_text(ctx, &b, &r))
             .transition(Presentation::cube(rustmotion::transitions::Direction::FromRight), 20)
-            .then(80, move |ctx| p_noise(ctx, &b2, &r2))
+            .then_named("Noise", 80, move |ctx| p_noise(ctx, &b2, &r2))
             .transition(Presentation::clock_wipe(), 25)
-            .then(95, move |ctx| p_media(ctx, &c3, &b3, &r3))
+            .then_named("Media", 95, move |ctx| p_media(ctx, &c3, &b3, &r3))
             .transition(Presentation::iris(), 25)
-            .then(95, move |ctx| p_audio(ctx, &m4, &b4, &r4))
+            .then_named("Audio", 95, move |ctx| p_audio(ctx, &m4, &b4, &r4))
             .transition(Presentation::flip(), 20)
-            .then(40, move |ctx| p_end(ctx, &b5, &r5))
+            .then_named("Akhir", 40, move |ctx| p_end(ctx, &b5, &r5))
     };
     let paket_total = paket.total();
     let paket = paket.build();
@@ -463,6 +617,12 @@ fn main() {
     let (b4, r4) = (bold.clone(), regular.clone());
     let (b5, r5) = (bold.clone(), regular.clone());
     let (b6, r6) = (bold.clone(), regular.clone());
+    let (b7, r7) = (bold.clone(), regular.clone());
+    let (b8, clip8) = (bold.clone(), Video::open(&clip_path).expect("buka video"));
+    let caps = rustmotion::captions::parse_srt(SRT).expect("SRT");
+    // Caption per kalimat → halaman maks. 3 kata (untuk data per kata, mis. Whisper, pakai tiktok_pages).
+    let pages = rustmotion::captions::caption_pages(&caps, 3);
+    let caps_end = caps.last().map(|c| c.end_ms).unwrap_or(0.0);
     Project::new()
         .add(
             Composition::new("Intro", W as u32, H as u32, 30.0, total, move |ctx| group([bg(ctx), series.clone()]))
@@ -496,7 +656,29 @@ fn main() {
         .add(
             Composition::new("Counter", 1080, 1080, 30.0, 120, move |ctx| counter(ctx, &b4, &r4))
                 .prop("title", "Total Pengguna")
-                .prop("target", "12345"),
+                .prop_number("target", 12345.0, Some(0.0), Some(1_000_000.0))
+                .prop_number("detik", 4.0, Some(2.0), Some(10.0))
+                .prop_color("warna", "#86efac")
+                .prop_select("tema", "hutan", &["hutan", "laut", "senja"])
+                .prop_bool("emoji", true)
+                // Durasi mengikuti prop "detik" (seperti calculateMetadata di Remotion).
+                .calculate_metadata(|mut m| {
+                    m.duration = m.seconds(m.prop_f32("detik"));
+                    m
+                }),
+        )
+        .add(Composition::new("Bentuk", W as u32, H as u32, 30.0, 150, move |ctx| scene_shapes(ctx, &b7, &r7)))
+        .add(
+            Composition::new("Caption", 1080, 1350, 30.0, 300, move |ctx| scene_captions(ctx, &clip8, &pages, &caps, &b8))
+                .prop_select("gaya", "tiktok", &["tiktok", "subtitle"])
+                .prop_color("warna", "#facc15")
+                .prop_bool("kapital", false)
+                // Durasi = akhir caption terakhir + 1 detik.
+                .calculate_metadata(move |mut m| {
+                    m.duration = m.seconds(caps_end as f32 / 1000.0 + 1.0);
+                    m
+                })
+                .audio(Audio::new(&beat).volume(0.5).fade_out(1.0)),
         )
         .run();
 }

@@ -24,13 +24,17 @@ use std::sync::Arc;
 pub mod anim;
 pub mod audio;
 pub mod audio_viz;
+pub mod captions;
 pub mod effects;
 pub mod font;
 pub mod node;
+pub mod paths;
 pub mod project;
 pub mod random;
 pub mod render;
+pub mod shapes;
 pub mod studio;
+pub mod timeline;
 pub mod transitions;
 pub mod video;
 
@@ -75,6 +79,22 @@ impl Ctx {
     pub fn prop_or<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
         self.prop(key).unwrap_or(default)
     }
+    /// Prop angka (0 jika tidak ada / bukan angka).
+    pub fn prop_f32(&self, key: &str) -> f32 {
+        self.prop(key).and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
+    }
+    /// Prop angka bulat (dibulatkan; 0 jika tidak ada).
+    pub fn prop_i64(&self, key: &str) -> i64 {
+        self.prop_f32(key).round() as i64
+    }
+    /// Prop boolean (`true`/`1`/`yes`).
+    pub fn prop_bool(&self, key: &str) -> bool {
+        matches!(self.prop(key), Some("true" | "1" | "yes"))
+    }
+    /// Prop warna hex (putih jika tidak valid).
+    pub fn prop_color(&self, key: &str) -> node::Color {
+        self.prop(key).and_then(node::Color::parse).unwrap_or(node::Color::WHITE)
+    }
     /// Konversi detik ke frame.
     pub fn seconds(&self, s: f32) -> i64 {
         (s * self.fps).round() as i64
@@ -93,10 +113,13 @@ pub mod prelude {
     pub use crate::audio::Audio;
     pub use crate::audio_viz::{AudioData, SpectrumOptions};
     pub use crate::effects::{ColorMatrix, Effect, Rotate3d};
+    pub use crate::captions::{Caption, CaptionPage, CaptionStyle};
     pub use crate::font::Font;
+    pub use crate::paths::{evolve_path, interpolate_path, parse_svg, path_length, point_at_length, trim_path, PathMeasure, PointAt};
+    pub use crate::shapes::{ellipse, heart, pie, regular_polygon, star, triangle, Pointing};
     pub use crate::video::Video;
     pub use crate::node::*;
-    pub use crate::project::{Composition, Project, RenderOptions};
+    pub use crate::project::{Metadata, PropKind, RenderProgress, Composition, Project, RenderOptions};
     pub use crate::random::{noise2d, noise3d, random, random_range};
     pub use crate::transitions::{Presentation, TransitionSeries};
     pub use tiny_skia::BlendMode;

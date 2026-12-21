@@ -22,7 +22,9 @@
   .comps li:hover { background: var(--panel2); }
   .comps li.active { background: #2a1a0e; color: #fdba74; }
   .comps small { display: block; color: var(--muted); font-size: 11px; }
-  .props { padding: 0 16px; display: flex; flex-direction: column; gap: 8px; overflow: auto; }
+  .props { padding: 0 16px; display: flex; flex-direction: column; gap: 8px; overflow: auto; min-height: 0; flex-shrink: 1; }
+  #props { padding-bottom: 8px; }
+  .comps { flex-shrink: 0; max-height: 40vh; }
   .props label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 11px; }
   input, select, button { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
   input:focus, select:focus { outline: 1px solid var(--accent2); }
@@ -49,6 +51,24 @@
   .track { position: relative; height: 14px; background: var(--panel2); border-radius: 3px; }
   .track span { position: absolute; top: 0; bottom: 0; background: #0e4a5e; border: 1px solid var(--accent2); border-radius: 3px;
     font-size: 10px; line-height: 12px; padding: 0 4px; white-space: nowrap; overflow: hidden; color: #bae6fd; }
+  .tracks { max-height: 190px; overflow-y: auto; position: relative; }
+  .track.seq span { background: #3b1f0b; border-color: var(--accent); color: #fed7aa; cursor: pointer; }
+  .track.seq span:hover { background: #57300f; }
+  .track.seq span.anon { background: #1f2430; border-color: #3b4252; color: var(--muted); }
+  .track.seq span.on { box-shadow: 0 0 0 1px #fdba74 inset; }
+  .playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #ef4444; pointer-events: none; z-index: 2; }
+  .props .check { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
+  .props .range { display: flex; gap: 6px; align-items: center; }
+  .props .range input[type=range] { flex: 1; accent-color: var(--accent); padding: 0; }
+  .props .range input[type=number] { width: 70px; }
+  .props input[type=color] { padding: 2px; height: 30px; width: 100%; }
+  .props .err { color: #fca5a5; font-size: 11px; white-space: pre-wrap; }
+  .job { display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+  .job .bar { height: 6px; background: var(--panel2); border-radius: 3px; overflow: hidden; }
+  .job .bar i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .2s; }
+  .job.done .bar i { background: #22c55e; } .job.error .bar i, .job.cancelled .bar i { background: #ef4444; }
+  .job .line { display: flex; gap: 6px; align-items: center; word-break: break-all; }
+  .job button { padding: 1px 6px; font-size: 11px; margin-left: auto; }
   .kbd { color: var(--muted); font-size: 11px; margin-left: auto; }
   .empty { color: var(--muted); }
   .banner { position: absolute; left: 20px; right: 20px; top: 12px; z-index: 5; border-radius: 8px; padding: 10px 14px;
@@ -70,6 +90,7 @@
     <ul class="comps" id="comps"></ul>
     <h3>Props</h3>
     <div class="props" id="props"><span class="empty">—</span></div>
+    <div class="props"><span class="err" id="propsErr"></span></div>
     <div class="spacer"></div>
     <div class="render">
       <div class="row">
@@ -81,6 +102,7 @@
         <button class="primary" id="renderBtn">Render</button>
       </div>
       <div id="renderStatus"></div>
+      <div id="jobs"></div>
     </div>
   </aside>
   <main>
@@ -106,7 +128,7 @@
     </div>
     <div class="timeline">
       <input type="range" id="scrub" min="0" max="0" value="0">
-      <div class="tracks" id="tracks"></div>
+      <div class="tracks" id="tracks"><div class="playhead" id="playhead"></div><div id="seqs"></div><div id="audioTracks"></div></div>
     </div>
   </footer>
 </div>
@@ -174,6 +196,8 @@ function draw() {
   }
   $('time').textContent = `${fmtTime(S.frame)} / ${fmtTime(S.comp.duration)}   frame ${S.frame} / ${S.comp.duration - 1}`;
   $('scrub').value = S.frame;
+  $('playhead').style.left = `calc(${(S.frame + 0.5) / S.comp.duration * 100}% - 1px)`;
+  document.querySelectorAll('#seqs span').forEach(sp => sp.classList.toggle('on', S.frame >= +sp.dataset.from && S.frame < +sp.dataset.to));
   $('hud').textContent = `${S.comp.width}×${S.comp.height} @ ${S.comp.fps}fps · render ${S.renderMs.toFixed(1)}ms · cache ${S.cache.size}`;
 }
 
@@ -188,11 +212,13 @@ function setFrame(f, fromUser) {
 function buildAudio() {
   S.audios.forEach(a => { a.el.pause(); a.el.src = ''; });
   S.audios = S.comp.audio.map((t, i) => {
-    const el = new Audio(`/audio?comp=${encodeURIComponent(S.comp.id)}&i=${i}`);
+    const q = new URLSearchParams({ comp: S.comp.id, i });
+    for (const [k, v] of Object.entries(S.props)) q.set('p.' + k, v);
+    const el = new Audio('/audio?' + q);
     el.preload = 'auto'; el.loop = t.loop;
     return { t, el };
   });
-  const tr = $('tracks'); tr.innerHTML = '';
+  const tr = $('audioTracks'); tr.innerHTML = '';
   S.comp.audio.forEach(t => {
     const row = document.createElement('div'); row.className = 'track';
     const s = document.createElement('span');
@@ -242,35 +268,133 @@ function tick(now) {
 }
 
 // ---------- UI ----------
+function clearCache() { S.cache.forEach(b => b.close()); S.cache.clear(); }
+function propsQuery(extra) {
+  const q = new URLSearchParams({ comp: S.comp.id, ...extra });
+  for (const [k, v] of Object.entries(S.props)) q.set('p.' + k, v);
+  return q;
+}
+
+// Kontrol sesuai jenis prop (skema dari Composition::prop_*).
+function propControl(spec) {
+  const k = spec.key, wrap = document.createElement('label');
+  const set = (v) => { S.props[k] = String(v); propsChanged(); };
+  if (spec.kind === 'bool') {
+    wrap.className = 'check';
+    const cb = document.createElement('input'); cb.type = 'checkbox';
+    cb.checked = ['true', '1', 'yes'].includes(S.props[k]);
+    cb.onchange = () => set(cb.checked);
+    wrap.append(cb, document.createTextNode(k));
+    return wrap;
+  }
+  wrap.textContent = k;
+  if (spec.kind === 'number') {
+    const num = document.createElement('input'); num.type = 'number'; num.value = S.props[k]; num.step = spec.step;
+    if (spec.min != null) num.min = spec.min;
+    if (spec.max != null) num.max = spec.max;
+    if (spec.min != null && spec.max != null) {
+      const row = document.createElement('div'); row.className = 'range';
+      const r = document.createElement('input'); r.type = 'range'; r.min = spec.min; r.max = spec.max; r.step = spec.step; r.value = S.props[k];
+      r.oninput = () => { num.value = r.value; set(r.value); };
+      num.oninput = () => { r.value = num.value; set(num.value); };
+      row.append(r, num); wrap.appendChild(row);
+    } else {
+      num.oninput = () => set(num.value);
+      wrap.appendChild(num);
+    }
+  } else if (spec.kind === 'color') {
+    const c = document.createElement('input'); c.type = 'color';
+    const v = S.props[k];
+    c.value = /^#[0-9a-f]{6}$/i.test(v) ? v : /^#[0-9a-f]{3}$/i.test(v) ? '#' + [...v.slice(1)].map(x => x + x).join('') : (v || '#000000').slice(0, 7);
+    c.oninput = () => set(c.value);
+    wrap.appendChild(c);
+  } else if (spec.kind === 'select') {
+    const sel = document.createElement('select');
+    for (const o of spec.options) { const op = document.createElement('option'); op.value = op.textContent = o; sel.appendChild(op); }
+    sel.value = S.props[k];
+    sel.onchange = () => set(sel.value);
+    wrap.appendChild(sel);
+  } else {
+    const inp = document.createElement('input'); inp.value = S.props[k];
+    inp.oninput = () => set(inp.value);
+    wrap.appendChild(inp);
+  }
+  return wrap;
+}
+
+// Props berubah → hitung ulang metadata (calculate_metadata) & timeline, lalu render ulang.
+let metaTimer = null;
+function propsChanged() {
+  clearCache(); pump();
+  clearTimeout(metaTimer);
+  metaTimer = setTimeout(refreshMeta, 200);
+}
+async function refreshMeta() {
+  if (!S.comp) return;
+  const id = S.comp.id;
+  const m = await (await fetch('/api/meta?' + propsQuery())).json();
+  if (!S.comp || S.comp.id !== id) return;
+  $('propsErr').textContent = m.error ? '⚠ ' + m.error : '';
+  const changed = ['width', 'height', 'fps', 'duration'].some(k => m[k] !== S.comp[k]) || JSON.stringify(m.audio) !== JSON.stringify(S.comp.audio);
+  Object.assign(S.comp, { width: m.width, height: m.height, fps: m.fps, duration: m.duration, audio: m.audio });
+  if (changed) {
+    $('scrub').max = m.duration - 1;
+    if (S.frame >= m.duration) S.frame = m.duration - 1;
+    const li = document.querySelector(`.comps li[data-id="${CSS.escape(id)}"] small`);
+    if (li) li.textContent = compInfo(S.comp);
+    clearCache(); buildAudio(); pump();
+  }
+  loadTimeline(); draw();
+}
+
+async function loadTimeline() {
+  const box = $('seqs'), id = S.comp.id;
+  let rows = [];
+  try { const r = await fetch('/api/timeline?' + propsQuery()); if (r.ok) rows = await r.json(); } catch (e) {}
+  if (!S.comp || S.comp.id !== id) return;
+  box.innerHTML = '';
+  const d = S.comp.duration;
+  for (const sq of rows) {
+    const row = document.createElement('div'); row.className = 'track seq';
+    const sp = document.createElement('span');
+    sp.style.left = (sq.from / d * 100) + "%";
+    sp.style.width = (sq.duration / d * 100) + '%';
+    sp.dataset.from = sq.from; sp.dataset.to = sq.from + sq.duration;
+    if (!sq.name) sp.classList.add('anon');
+    sp.textContent = '│'.repeat(sq.depth) + (sq.depth ? ' ' : '') + (sq.name || 'Sequence') + `  ${sq.from}–${sq.from + sq.duration - 1}`;
+    sp.title = `${sq.name || 'Sequence'}: frame ${sq.from}–${sq.from + sq.duration - 1} (${(sq.duration / S.comp.fps).toFixed(2)}s)`;
+    sp.onclick = () => setFrame(sq.from, true);
+    row.appendChild(sp); box.appendChild(row);
+  }
+  draw();
+}
+
 function selectComp(c, keep) {
   pause();
   const prevProps = S.props;
   S.comp = c; S.frame = keep ? Math.min(keep.frame, c.duration - 1) : 0;
-  S.props = { ...c.props };
+  S.props = Object.fromEntries(c.schema.map(p => [p.key, p.default]));
   // Saat hot reload, pertahankan props yang sudah diedit.
   if (keep) for (const k of Object.keys(S.props)) if (k in prevProps) S.props[k] = prevProps[k];
-  S.cache.forEach(b => b.close()); S.cache.clear();
+  clearCache();
   document.querySelectorAll('.comps li').forEach(li => li.classList.toggle('active', li.dataset.id === c.id));
   $('scrub').max = c.duration - 1;
   const box = $('props'); box.innerHTML = '';
-  const keys = Object.keys(c.props);
-  if (!keys.length) box.innerHTML = '<span class="empty">Tidak ada props</span>';
-  for (const k of keys) {
-    const l = document.createElement('label'); l.textContent = k;
-    const inp = document.createElement('input'); inp.value = S.props[k];
-    inp.addEventListener('input', () => { S.props[k] = inp.value; S.cache.forEach(b => b.close()); S.cache.clear(); pump(); });
-    l.appendChild(inp); box.appendChild(l);
-  }
+  $('propsErr').textContent = c.error ? '⚠ ' + c.error : '';
+  if (!c.schema.length) box.innerHTML = '<span class="empty">Tidak ada props</span>';
+  for (const spec of c.schema) box.appendChild(propControl(spec));
   history.replaceState(null, '', '#' + encodeURIComponent(c.id));
   buildAudio(); pump(); draw();
+  if (keep) refreshMeta(); else loadTimeline();
 }
+function compInfo(c) { return `${c.width}×${c.height} · ${c.fps}fps · ${(c.duration / c.fps).toFixed(1)}s`; }
 
 async function loadComps(keep) {
   S.comps = await (await fetch('/api/compositions')).json();
   const ul = $('comps'); ul.innerHTML = '';
   for (const c of S.comps) {
     const li = document.createElement('li'); li.dataset.id = c.id;
-    li.innerHTML = `${c.id}<small>${c.width}×${c.height} · ${c.fps}fps · ${(c.duration / c.fps).toFixed(1)}s</small>`;
+    li.innerHTML = `${esc(c.id)}<small>${compInfo(c)}</small>`;
     li.onclick = () => selectComp(c);
     ul.appendChild(li);
   }
@@ -311,6 +435,7 @@ async function pollStatus() {
 async function init() {
   await loadComps(null);
   requestAnimationFrame(tick);
+  pollJobs();
   pollStatus();
 }
 
@@ -321,18 +446,44 @@ $('toStart').onclick = () => setFrame(0, true);
 $('loop').onclick = () => { S.loop = !S.loop; $('loop').style.opacity = S.loop ? 1 : .4; };
 $('mute').onclick = () => { S.muted = !S.muted; $('mute').textContent = S.muted ? '🔇' : '🔊'; syncAudio(true); };
 $('scrub').oninput = (e) => setFrame(+e.target.value, true);
-$('scale').onchange = (e) => { S.scale = +e.target.value; S.cache.forEach(b => b.close()); S.cache.clear(); pump(); };
+$('scale').onchange = (e) => { S.scale = +e.target.value; clearCache(); pump(); };
 $('renderBtn').onclick = async () => {
-  const btn = $('renderBtn'), st = $('renderStatus');
-  btn.disabled = true; st.textContent = 'Merender…';
-  const q = new URLSearchParams({ comp: S.comp.id, format: $('format').value });
-  for (const [k, v] of Object.entries(S.props)) q.set('p.' + k, v);
+  const st = $('renderStatus');
+  st.textContent = '';
   try {
-    const r = await (await fetch('/api/render?' + q, { method: 'POST' })).json();
-    st.textContent = r.ok ? `✔ ${r.path} (${r.seconds}s)` : '✖ ' + r.error;
+    const r = await (await fetch('/api/render?' + propsQuery({ format: $('format').value }), { method: 'POST' })).json();
+    if (!r.ok) st.textContent = '✖ ' + r.error;
+    pollJobs();
   } catch (e) { st.textContent = '✖ ' + e; }
-  btn.disabled = false;
 };
+
+// ---------- progres render ----------
+let jobsTimer = null;
+async function pollJobs() {
+  clearTimeout(jobsTimer);
+  let list = [];
+  try { list = await (await fetch('/api/jobs', { cache: 'no-store' })).json(); } catch (e) {}
+  const box = $('jobs'); box.innerHTML = '';
+  for (const j of list.slice(0, 4)) {
+    const el = document.createElement('div'); el.className = 'job ' + j.state;
+    const pct = j.total ? Math.round(j.done / j.total * 100) : 0;
+    const label = {
+      running: `⏳ ${j.comp}: ${j.done}/${j.total} (${pct}%) · ${j.fps.toFixed(0)} fps`,
+      done: `✔ ${j.output} (${j.seconds.toFixed(1)}s)`,
+      error: `✖ ${j.comp}: ${j.error}`,
+      cancelled: `■ ${j.comp}: dibatalkan`,
+    }[j.state];
+    el.innerHTML = `<div class="line"><span>${esc(label)}</span></div><div class="bar"><i style="width:${j.state === 'running' ? pct : 100}%"></i></div>`;
+    if (j.state === 'running') {
+      const b = document.createElement('button'); b.textContent = 'Batal';
+      b.onclick = () => fetch('/api/jobs/cancel?job=' + j.id, { method: 'POST' }).then(pollJobs);
+      el.querySelector('.line').appendChild(b);
+    }
+    box.appendChild(el);
+  }
+  if (list.some(j => j.state === 'running')) jobsTimer = setTimeout(pollJobs, 400);
+}
+
 document.addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT' && e.target.type !== 'range') return;
   const step = e.shiftKey ? 10 : 1;

@@ -81,7 +81,7 @@ fn arc_path(cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32) -> Option<
     pb.finish()
 }
 
-fn shape_path(s: &Shape) -> Option<tiny_skia::Path> {
+pub(crate) fn shape_path(s: &Shape) -> Option<tiny_skia::Path> {
     match s {
         Shape::Rect { x, y, w, h, radius } => rounded_rect(*x, *y, *w, *h, *radius),
         Shape::Circle { cx, cy, r } => PathBuilder::from_circle(*cx, *cy, *r),
@@ -147,10 +147,21 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             }
         }
         Node::Text(t) => {
-            if let Some(path) = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width) {
+            let layout = t.font.layout_text(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
+            if let Some(path) = &layout.path {
                 if let Some(p) = sk_paint(&t.paint, opacity) {
-                    pm.fill_path(&path, &p, FillRule::Winding, ts, None);
+                    pm.fill_path(path, &p, FillRule::Winding, ts, None);
                 }
+            }
+            for (path, c) in &layout.layers {
+                if let Some(p) = sk_paint(&Paint::Solid(*c), opacity) {
+                    pm.fill_path(path, &p, FillRule::Winding, ts, None);
+                }
+            }
+            for img in &layout.images {
+                let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+                let (sx, sy) = (img.w / img.pixmap.width() as f32, img.h / img.pixmap.height() as f32);
+                pm.draw_pixmap(0, 0, img.pixmap.as_ref().as_ref(), &paint, ts.pre_translate(img.x, img.y).pre_scale(sx, sy), None);
             }
         }
         Node::Image { pixmap, x, y, w, h } => {
@@ -255,7 +266,7 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
                 draw(&component(&c), pm, ts, opacity, &c);
             }
         }
-        Node::Sequence { from, duration, component } => {
+        Node::Sequence { from, duration, component, .. } => {
             let Some(child) = sequence_ctx(ctx, *from, *duration) else { return };
             let n = component(&child);
             draw(&n, pm, ts, opacity, &child);
@@ -329,8 +340,9 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
             Some(outset(b, stroke.as_ref().map_or(0.0, |s| s.1 / 2.0 * k) + 1.0))
         }
         Node::Text(t) => {
-            let p = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width)?;
-            path_bounds(p, ts).map(|b| outset(b, 1.0))
+            let layout = t.font.layout_text(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
+            let b = layout.bounds()?;
+            rect_bounds(b.x(), b.y(), b.width(), b.height(), ts).map(|b| outset(b, 1.0))
         }
         Node::Image { x, y, w, h, .. } => rect_bounds(*x, *y, *w, *h, ts),
         Node::Video(v) => rect_bounds(v.x, v.y, v.w, v.h, ts),
@@ -357,7 +369,7 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
                 }
             })
         }
-        Node::Sequence { from, duration, component } => {
+        Node::Sequence { from, duration, component, .. } => {
             let child = sequence_ctx(ctx, *from, *duration)?;
             bounds(&component(&child), ts, &child)
         }
@@ -417,7 +429,7 @@ fn visible_text(t: &crate::node::TextNode) -> String {
     }
 }
 
-fn sequence_ctx(ctx: &Ctx, from: i64, duration: Option<i64>) -> Option<Ctx> {
+pub(crate) fn sequence_ctx(ctx: &Ctx, from: i64, duration: Option<i64>) -> Option<Ctx> {
     let rel = ctx.frame - from;
     if rel < 0 || duration.is_some_and(|d| rel >= d) {
         return None;

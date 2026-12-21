@@ -5,12 +5,155 @@
 
 use std::sync::Arc;
 
-use rustybuzz::ttf_parser::{GlyphId, OutlineBuilder};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use rustybuzz::ttf_parser::{self, colr, GlyphId, OutlineBuilder, RasterImageFormat, RgbaColor};
+use tiny_skia::Pixmap;
 use rustybuzz::{Direction, UnicodeBuffer};
 use tiny_skia::{Path, PathBuilder};
 use unicode_bidi::BidiInfo;
 
-use crate::node::Align;
+use crate::node::{Align, Color};
+
+/// Gambar glyph berwarna (emoji bitmap) yang sudah diposisikan.
+#[derive(Clone)]
+pub struct GlyphImage {
+    pub pixmap: Arc<Pixmap>,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Hasil tata letak teks: outline biasa + glyph berwarna.
+#[derive(Clone, Default)]
+pub struct TextLayout {
+    /// Glyph outline biasa (diwarnai dengan paint teks).
+    pub path: Option<Path>,
+    /// Glyph bitmap berwarna (CBDT/sbix — Noto Color Emoji, Apple Color Emoji).
+    pub images: Vec<GlyphImage>,
+    /// Layer glyph vektor berwarna (COLR — mis. Segoe UI Emoji).
+    pub layers: Vec<(Path, Color)>,
+}
+
+impl TextLayout {
+    /// Kotak pembatas (koordinat lokal).
+    pub fn bounds(&self) -> Option<tiny_skia::Rect> {
+        let mut r: Option<(f32, f32, f32, f32)> = None;
+        let mut add = |l: f32, t: f32, rr: f32, b: f32| {
+            r = Some(match r {
+                None => (l, t, rr, b),
+                Some((a, bb, c, d)) => (a.min(l), bb.min(t), c.max(rr), d.max(b)),
+            })
+        };
+        if let Some(p) = &self.path {
+            let b = p.bounds();
+            add(b.left(), b.top(), b.right(), b.bottom());
+        }
+        for i in &self.images {
+            add(i.x, i.y, i.x + i.w, i.y + i.h);
+        }
+        for (p, _) in &self.layers {
+            let b = p.bounds();
+            add(b.left(), b.top(), b.right(), b.bottom());
+        }
+        let (l, t, rr, b) = r?;
+        tiny_skia::Rect::from_ltrb(l, t, rr.max(l + 1.0), b.max(t + 1.0))
+    }
+}
+
+/// Decode PNG glyph sekali saja (cache global).
+fn raster_glyph(face: &ttf_parser::Face, key: usize, gid: GlyphId, ppem: u16) -> Option<(Arc<Pixmap>, f32, f32, f32, f32, u16)> {
+    type Entry = Option<(Arc<Pixmap>, f32, f32, f32, f32, u16)>;
+    static CACHE: OnceLock<Mutex<HashMap<(usize, u16, u16), Entry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().ok()?.get(&(key, gid.0, ppem)) {
+        return v.clone();
+    }
+    let v = face.glyph_raster_image(gid, ppem).and_then(|img| {
+        if img.format != RasterImageFormat::PNG {
+            return None;
+        }
+        let pm = Pixmap::decode_png(img.data).ok()?;
+        Some((Arc::new(pm), img.x as f32, img.y as f32, img.width as f32, img.height as f32, img.pixels_per_em))
+    });
+    cache.lock().ok()?.insert((key, gid.0, ppem), v.clone());
+    v
+}
+
+/// Painter COLR sederhana: setiap layer = (outline ter-clip, warna).
+/// COLRv0 (layer warna solid) akurat; gradien COLRv1 didekati dengan warna rata-rata stop-nya.
+struct ColrPainter<'f, 'a> {
+    face: &'f ttf_parser::Face<'a>,
+    base: tiny_skia::Transform,
+    stack: Vec<tiny_skia::Transform>,
+    current: Option<Path>,
+    clips: Vec<Option<Path>>,
+    out: Vec<(Path, Color)>,
+}
+
+impl ColrPainter<'_, '_> {
+    fn ts(&self) -> tiny_skia::Transform {
+        self.stack.last().copied().unwrap_or(self.base)
+    }
+    fn avg(stops: impl Iterator<Item = colr::ColorStop>) -> Color {
+        let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for s in stops {
+            r += s.color.red as u32;
+            g += s.color.green as u32;
+            b += s.color.blue as u32;
+            a += s.color.alpha as u32;
+            n += 1;
+        }
+        let n = n.max(1);
+        Color::rgba((r / n) as u8, (g / n) as u8, (b / n) as u8, (a / n) as u8)
+    }
+}
+
+impl<'a> colr::Painter<'a> for ColrPainter<'_, 'a> {
+    fn outline_glyph(&mut self, glyph_id: GlyphId) {
+        let mut pb = PathBuilder::new();
+        let mut b = Builder { pb: &mut pb, ox: 0.0, oy: 0.0, s: 1.0 };
+        self.face.outline_glyph(glyph_id, &mut b);
+        // Koordinat font (y ke atas) → transform aktif.
+        self.current = pb.finish().and_then(|p| p.transform(self.ts().pre_scale(1.0, -1.0)));
+    }
+    fn paint(&mut self, paint: colr::Paint<'a>) {
+        let color = match paint {
+            colr::Paint::Solid(c) => Color::rgba(c.red, c.green, c.blue, c.alpha),
+            colr::Paint::LinearGradient(g) => Self::avg(g.stops(0, &[])),
+            colr::Paint::RadialGradient(g) => Self::avg(g.stops(0, &[])),
+            colr::Paint::SweepGradient(g) => Self::avg(g.stops(0, &[])),
+        };
+        let shape = self.clips.iter().rev().find_map(|c| c.clone()).or_else(|| self.current.clone());
+        if let Some(p) = shape {
+            self.out.push((p, color));
+        }
+    }
+    fn push_clip(&mut self) {
+        self.clips.push(self.current.clone());
+    }
+    fn push_clip_box(&mut self, _clipbox: colr::ClipBox) {
+        self.clips.push(None);
+    }
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
+    fn push_layer(&mut self, _mode: colr::CompositeMode) {}
+    fn pop_layer(&mut self) {}
+    fn push_transform(&mut self, t: ttf_parser::Transform) {
+        let m = tiny_skia::Transform::from_row(t.a, t.b, t.c, t.d, t.e, t.f);
+        // Transform COLR berada di ruang font (y ke atas): flip → terapkan → flip balik.
+        let flip = tiny_skia::Transform::from_scale(1.0, -1.0);
+        let local = flip.pre_concat(m).pre_concat(flip);
+        let next = self.ts().pre_concat(local);
+        self.stack.push(next);
+    }
+    fn pop_transform(&mut self) {
+        self.stack.pop();
+    }
+}
 
 /// Font TrueType/OpenType, opsional dengan font cadangan (fallback).
 /// Murah untuk di-clone (isinya `Arc`).
@@ -52,6 +195,14 @@ const WIDE: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "C:\\Windows\\Fonts\\seguisym.ttf",
+];
+/// Font emoji berwarna.
+const EMOJI: &[&str] = &[
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
+    "/System/Library/Fonts/Apple Color Emoji.ttc",
+    "C:\\Windows\\Fonts\\seguiemj.ttf",
 ];
 const WIDE_BOLD: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
@@ -101,10 +252,19 @@ impl Font {
             Self::find(REGULAR)?
         };
         let wide = if bold { Self::find(WIDE_BOLD).or_else(|_| Self::find(WIDE)) } else { Self::find(WIDE) };
-        Ok(match wide {
+        let base = match wide {
             Ok(w) => base.fallback(&w),
             Err(_) => base,
+        };
+        Ok(match Self::emoji() {
+            Ok(e) => base.fallback(&e),
+            Err(_) => base,
         })
+    }
+
+    /// Font emoji berwarna bawaan sistem (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji).
+    pub fn emoji() -> Result<Self, String> {
+        Self::find(EMOJI)
     }
 
     fn face(&self, i: usize) -> rustybuzz::Face<'_> {
@@ -127,12 +287,19 @@ impl Font {
                 let text = &line[run.clone()];
                 // Pecah run per font yang punya glyph-nya.
                 let mut segs: Vec<(usize, String)> = Vec::new();
-                for ch in text.chars() {
+                let mut it = text.chars().peekable();
+                while let Some(ch) = it.next() {
                     let has = |fi: usize| faces[fi].glyph_index(ch).is_some();
+                    let next_vs = matches!(it.peek(), Some('\u{FE0F}' | '\u{20E3}'));
                     let cur = segs.last().map(|s| s.0);
-                    let fi = match cur {
-                        Some(c) if has(c) || ch.is_whitespace() => c,
-                        _ => (0..faces.len()).find(|&i| has(i)).unwrap_or(cur.unwrap_or(0)),
+                    // Emoji: utamakan font berwarna walau font teks juga punya glyph hitam-putihnya.
+                    let color_fi = if (is_emoji(ch) || next_vs) && !matches!(ch, '\u{FE0F}' | '\u{20E3}' | '\u{200D}') { (0..faces.len()).find(|&i| has(i) && is_color_face(&faces[i])) } else { None };
+                    let joiner = matches!(ch, '\u{200D}' | '\u{FE0F}' | '\u{20E3}') || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch);
+                    let fi = match (color_fi, cur) {
+                        (Some(e), _) => e,
+                        (None, Some(c)) if joiner => c,
+                        (None, Some(c)) if (has(c) || ch.is_whitespace()) && !is_color_face(&faces[c]) => c,
+                        _ => (0..faces.len()).find(|&i| has(i) && !is_color_face(&faces[i])).or_else(|| (0..faces.len()).find(|&i| has(i))).unwrap_or(cur.unwrap_or(0)),
                     };
                     match segs.last_mut() {
                         Some((f, s)) if *f == fi => s.push(ch),
@@ -248,6 +415,66 @@ impl Font {
         }
     }
 
+    /// Tata letak teks lengkap: outline + emoji berwarna.
+    #[allow(clippy::too_many_arguments)]
+    pub fn layout_text(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+        align: Align,
+        line_height: f32,
+        letter_spacing: f32,
+        max_width: Option<f32>,
+    ) -> TextLayout {
+        let primary = self.face(0);
+        let ascender = primary.ascender() as f32 * size / primary.units_per_em() as f32;
+        let faces: Vec<rustybuzz::Face> = (0..self.faces.len()).map(|i| self.face(i)).collect();
+        let mut pb = PathBuilder::new();
+        let mut out = TextLayout::default();
+        for (i, line) in self.lines(text, size, letter_spacing, max_width).iter().enumerate() {
+            let (glyphs, width) = self.shape_line(line, size, letter_spacing);
+            let start = match align {
+                Align::Left => x,
+                Align::Center => x - width / 2.0,
+                Align::Right => x - width,
+            };
+            let baseline = y + ascender + i as f32 * size * line_height;
+            for g in glyphs {
+                let face = &faces[g.face];
+                let upem = face.units_per_em() as f32;
+                let s = size / upem;
+                let (gx, gy) = (start + g.x, baseline + g.y);
+                let gid = GlyphId(g.glyph);
+                // 1) Bitmap berwarna.
+                let key = Arc::as_ptr(&self.faces[g.face]) as usize;
+                if let Some((pm, ix, iy, iw, ih, ppem)) = raster_glyph(face, key, gid, size.round().clamp(1.0, 512.0) as u16) {
+                    let k = size / ppem as f32;
+                    // Lebar/tinggi diambil dari bitmap asli; offset y = tepi bawah relatif baseline.
+                    let (w, h) = (pm.width() as f32 * k, pm.height() as f32 * k);
+                    let _ = (iw, ih);
+                    out.images.push(GlyphImage { pixmap: pm, x: gx + ix * k, y: gy - iy * k - h, w, h });
+                    continue;
+                }
+                // 2) Glyph vektor berwarna (COLR).
+                if face.is_color_glyph(gid) {
+                    let base = tiny_skia::Transform::from_row(s, 0.0, 0.0, s, gx, gy);
+                    let mut p = ColrPainter { face, base, stack: Vec::new(), current: None, clips: Vec::new(), out: Vec::new() };
+                    if face.paint_color_glyph(gid, 0, RgbaColor::new(0, 0, 0, 255), &mut p).is_some() && !p.out.is_empty() {
+                        out.layers.extend(p.out);
+                        continue;
+                    }
+                }
+                // 3) Outline biasa.
+                let mut b = Builder { pb: &mut pb, ox: gx, oy: gy, s };
+                face.outline_glyph(gid, &mut b);
+            }
+        }
+        out.path = pb.finish();
+        out
+    }
+
     /// Ubah teks (boleh multi-baris dengan `\n`) jadi satu `Path`.
     /// `(x, y)` = titik atas kotak teks; horizontalnya kiri/tengah/kanan sesuai `align`.
     #[allow(clippy::too_many_arguments)]
@@ -283,6 +510,17 @@ impl Font {
         }
         pb.finish()
     }
+}
+
+/// Karakter yang biasanya ditampilkan sebagai emoji.
+fn is_emoji(c: char) -> bool {
+    matches!(c as u32,
+        0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x2300..=0x23FF | 0x2190..=0x21FF | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x00A9 | 0x00AE | 0x2122)
+}
+
+fn is_color_face(f: &rustybuzz::Face) -> bool {
+    let t = f.tables();
+    t.colr.is_some() || t.sbix.is_some() || t.cbdt.is_some()
 }
 
 struct Builder<'a> {
@@ -329,6 +567,24 @@ mod tests {
 
     fn dejavu() -> Option<Font> {
         Font::find(WIDE).ok()
+    }
+
+    #[test]
+    fn emoji_uses_color_bitmap() {
+        let (Some(dv), Ok(em)) = (dejavu(), Font::emoji()) else { return };
+        let f = dv.fallback(&em);
+        let l = f.layout_text("Hai 🎬🚀👨‍👩‍👧", 0.0, 0.0, 64.0, Align::Left, 1.2, 0.0, None);
+        assert!(l.path.is_some(), "teks biasa tetap outline");
+        // 3 emoji → 3 gambar (keluarga ZWJ digabung jadi satu glyph oleh shaping).
+        assert_eq!(l.images.len(), 3, "jumlah gambar emoji");
+        // Keycap 1️⃣ = satu glyph berwarna.
+        let k = f.layout_text("1\u{FE0F}\u{20E3}", 0.0, 0.0, 64.0, Align::Left, 1.2, 0.0, None);
+        assert_eq!((k.images.len(), k.path.is_none()), (1, true));
+        for i in &l.images {
+            assert!((i.h - 64.0).abs() < 16.0, "tinggi emoji ≈ ukuran font: {}", i.h);
+        }
+        // Emoji berada setelah teks "Hai " dan berurutan ke kanan.
+        assert!(l.images[0].x > 60.0 && l.images[1].x > l.images[0].x);
     }
 
     #[test]
