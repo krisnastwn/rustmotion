@@ -4,6 +4,15 @@ Make videos **programmatically with Rust**, inspired by [Remotion](https://remot
 Every frame is a pure function `Fn(&Ctx) -> Node`: read the frame number, return a scene.
 Frames are rendered in parallel (rayon + tiny-skia) and then encoded by **ffmpeg**.
 
+> **Status:** early (v0.1), not published on crates.io yet. The API may change.
+> rustmotion is an independent project and is not affiliated with or endorsed by Remotion;
+> the table below only maps Remotion concepts to their rustmotion equivalents.
+
+```toml
+[dependencies]
+rustmotion = { git = "https://github.com/krisnastwn/rustmotion" }
+```
+
 | Remotion (React)                       | rustmotion (Rust)                                   |
 |----------------------------------------|-----------------------------------------------------|
 | `<Composition>`                        | `Composition::new(id, w, h, fps, frames, \|ctx\| …)`|
@@ -281,3 +290,6 @@ src/project.rs  Composition, typed props, calculate_metadata, parallel render �
 - Full-canvas blur with a large sigma is still the most expensive; limit it to small elements where possible.
 - Gradients in COLRv1 emoji are approximated by their average colour; bitmap emoji (Noto/Apple) render exactly.
 - `calculate_metadata` is called by Studio every time props change — keep it fast (cache if needed).
+
+## License
+MIT — see [LICENSE](LICENSE).

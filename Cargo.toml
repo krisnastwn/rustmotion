@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Make videos programmatically with Rust — inspired by Remotion"
 license = "MIT"
+repository = "https://github.com/krisnastwn/rustmotion"
+readme = "README.md"
+keywords = ["video", "animation", "remotion", "ffmpeg"]
+categories = ["multimedia::video", "graphics"]
 
 [dependencies]
 tiny-skia = "0.11"
