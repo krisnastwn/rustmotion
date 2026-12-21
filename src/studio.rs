@@ -271,8 +271,9 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
                 Err(e) => return err(&mut stream, "404 Not Found", e),
             };
             let fmt = req.query.get("format").map(String::as_str).unwrap_or("mp4");
-            let fmt = if ["mp4", "webm", "gif"].contains(&fmt) { fmt } else { "mp4" };
-            let out = format!("out/{}.{fmt}", c.id);
+            let fmt = if ["mp4", "mov", "webm", "gif", "png", "mp3", "wav"].contains(&fmt) { fmt } else { "mp4" };
+            // PNG = deretan gambar di folder out/<id>/.
+            let out = if fmt == "png" { format!("out/{}/", c.id) } else { format!("out/{}.{fmt}", c.id) };
             let _ = std::fs::create_dir_all("out");
             let t0 = Instant::now();
             let opts = RenderOptions { props: props_from(&req.query), quiet: true, ..RenderOptions::new(&out) };

@@ -69,7 +69,7 @@ impl Composition {
     }
 
     fn ctx(&self, frame: i64, props: &Arc<HashMap<String, String>>) -> Ctx {
-        Ctx { frame, fps: self.fps, width: self.width, height: self.height, duration: self.duration, props: props.clone() }
+        Ctx { frame, global_frame: frame, fps: self.fps, width: self.width, height: self.height, duration: self.duration, props: props.clone() }
     }
 
     pub(crate) fn merged_props(&self, overrides: &HashMap<String, String>) -> Arc<HashMap<String, String>> {
@@ -105,31 +105,38 @@ impl Composition {
         self.render_frame(frame, props).save_png(out).map_err(|e| e.to_string())
     }
 
-    /// Render rentang frame ke file video (mp4/mov/mkv/webm/gif) lewat ffmpeg.
+    /// Render rentang frame ke file: video (mp4/mov/mkv/webm/gif), deretan PNG, atau audio saja.
+    /// Format ditebak dari ekstensi output, atau dipilih dengan `opts.codec`.
     pub fn render_video(&self, opts: &RenderOptions) -> Result<(), String> {
         let (start, end) = opts.frames.unwrap_or((0, self.duration - 1));
         if start > end || end >= self.duration || start < 0 {
             return Err(format!("rentang frame {start}-{end} tidak valid (durasi {})", self.duration));
         }
-        let ext = opts.output.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_lowercase();
-        let mut args: Vec<String> = vec![
-            "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        args.extend(["-s".into(), format!("{}x{}", self.width, self.height), "-r".into(), format!("{}", self.fps), "-i".into(), "-".into()]);
+        let transparent = self.background.a < 255;
+        let codec = opts.codec.unwrap_or_else(|| Codec::from_path(&opts.output, transparent));
+        if codec == Codec::PngSequence {
+            return self.render_png_sequence(opts, start, end);
+        }
+        let audio_only = codec.is_audio_only();
+        let frames_total = end - start + 1;
+        let secs = frames_total as f32 / self.fps;
+
+        let mut args: Vec<String> = ["-y", "-loglevel", "error"].map(String::from).to_vec();
+        if audio_only {
+            // Trek senyap sepanjang komposisi sebagai dasar campuran.
+            args.extend(["-f", "lavfi", "-t", &format!("{secs:.4}"), "-i", "anullsrc=r=44100:cl=stereo"].map(String::from));
+        } else {
+            args.extend(["-f", "rawvideo", "-pix_fmt", "rgba"].map(String::from));
+            args.extend(["-s".into(), format!("{}x{}", self.width, self.height), "-r".into(), format!("{}", self.fps), "-i".into(), "-".into()]);
+        }
         let mut temp_files = Vec::new();
-        // Audio: hanya untuk format yang mendukung, dan hanya jika merender dari frame 0
-        // (untuk rentang parsial, audio digeser agar tetap sinkron).
-        let with_audio = ext != "gif" && !self.audio.is_empty();
-        if with_audio {
+        if codec.has_audio() && (audio_only || !self.audio.is_empty()) {
+            // Geser track ke rentang yang dirender agar tetap sinkron.
             let shifted: Vec<Audio> = self
                 .audio
                 .iter()
                 .cloned()
                 .map(|mut a| {
-                    // Geser ke rentang yang dirender.
                     let cut = (start - a.from).max(0);
                     a.trim_start += cut as f32 / self.fps;
                     a.duration = Some(a.end(self.duration) - a.from - cut);
@@ -138,71 +145,256 @@ impl Composition {
                     a
                 })
                 .collect();
-            let (inputs, filter, temps) = audio::ffmpeg_args(&shifted, self.fps, end - start + 1);
+            let (inputs, filter, temps) = audio::ffmpeg_args(&shifted, self.fps, frames_total, audio_only);
             temp_files = temps;
             if let Some(filter) = filter {
                 args.extend(inputs);
-                args.extend(["-filter_complex".into(), filter, "-map".into(), "0:v".into(), "-map".into(), "[aout]".into()]);
-                let acodec: &[&str] = if ext == "webm" { &["-c:a", "libopus", "-b:a", "160k"] } else { &["-c:a", "aac", "-b:a", "192k"] };
-                args.extend(acodec.iter().map(|s| s.to_string()));
-                args.extend(["-t".into(), format!("{:.4}", (end - start + 1) as f32 / self.fps)]);
+                args.extend(["-filter_complex".into(), filter]);
+                if !audio_only {
+                    args.extend(["-map".into(), "0:v".into()]);
+                }
+                args.extend(["-map".into(), "[aout]".into()]);
+                args.extend(codec.audio_args().iter().map(|s| s.to_string()));
+                args.extend(["-t".into(), format!("{secs:.4}")]);
             }
         }
-        let codec: &[&str] = match ext.as_str() {
-            "webm" => &["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-pix_fmt", "yuv420p"],
-            "gif" => &["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse"],
-            _ => &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-movflags", "+faststart"],
-        };
-        args.extend(codec.iter().map(|s| s.to_string()));
+        if !audio_only {
+            args.extend(codec.video_args(transparent));
+        }
         args.push(opts.output.to_string_lossy().into_owned());
 
         let mut child = Command::new(&opts.ffmpeg)
             .args(&args)
-            .stdin(Stdio::piped())
+            .stdin(if audio_only { Stdio::null() } else { Stdio::piped() })
             .spawn()
             .map_err(|e| format!("gagal menjalankan ffmpeg ({}): {e}", opts.ffmpeg))?;
-        let mut stdin = child.stdin.take().unwrap();
 
-        let props = self.merged_props(&opts.props);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(opts.concurrency.unwrap_or(0))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let chunk = (pool.current_num_threads() * 4) as i64;
-        let total = end - start + 1;
-        let t0 = Instant::now();
-        let mut f = start;
-        while f <= end {
-            let upto = (f + chunk - 1).min(end);
-            let frames: Vec<Pixmap> = pool.install(|| (f..=upto).into_par_iter().map(|i| self.render_with(i, &props)).collect());
-            for pm in &frames {
-                stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg berhenti: {e}"))?;
-            }
-            let done = upto - start + 1;
-            if !opts.quiet {
-                eprint!(
-                    "\r  Rendering {}: {done}/{total} frame ({:.0}%) — {:.1} fps   ",
-                    self.id,
-                    done as f32 / total as f32 * 100.0,
-                    done as f32 / t0.elapsed().as_secs_f32().max(1e-3)
-                );
-            }
-            f = upto + 1;
-        }
-        drop(stdin);
+        let result = if audio_only { Ok(()) } else { self.pipe_frames(&mut child, opts, start, end, transparent) };
         let status = child.wait().map_err(|e| e.to_string());
         for f in &temp_files {
             let _ = std::fs::remove_file(f);
         }
         let _ = std::fs::remove_dir(".rustmotion-tmp");
+        result?;
         let status = status?;
-        if !opts.quiet {
+        if !opts.quiet && !audio_only {
             eprintln!();
         }
         if !status.success() {
             return Err(format!("ffmpeg keluar dengan status {status}"));
         }
         Ok(())
+    }
+
+    fn pool(&self, opts: &RenderOptions) -> Result<rayon::ThreadPool, String> {
+        rayon::ThreadPoolBuilder::new().num_threads(opts.concurrency.unwrap_or(0)).build().map_err(|e| e.to_string())
+    }
+
+    fn progress(&self, opts: &RenderOptions, done: i64, total: i64, t0: Instant) {
+        if !opts.quiet {
+            eprint!(
+                "\r  Rendering {}: {done}/{total} frame ({:.0}%) — {:.1} fps   ",
+                self.id,
+                done as f32 / total as f32 * 100.0,
+                done as f32 / t0.elapsed().as_secs_f32().max(1e-3)
+            );
+        }
+    }
+
+    /// Render paralel per potongan, kirim berurutan ke stdin ffmpeg.
+    fn pipe_frames(&self, child: &mut std::process::Child, opts: &RenderOptions, start: i64, end: i64, transparent: bool) -> Result<(), String> {
+        let mut stdin = child.stdin.take().ok_or("stdin ffmpeg tidak tersedia")?;
+        let props = self.merged_props(&opts.props);
+        let pool = self.pool(opts)?;
+        let chunk = (pool.current_num_threads() * 4) as i64;
+        let t0 = Instant::now();
+        let mut f = start;
+        while f <= end {
+            let upto = (f + chunk - 1).min(end);
+            let frames: Vec<Pixmap> = pool.install(|| {
+                (f..=upto)
+                    .into_par_iter()
+                    .map(|i| {
+                        let mut pm = self.render_with(i, &props);
+                        if transparent {
+                            demultiply(&mut pm);
+                        }
+                        pm
+                    })
+                    .collect()
+            });
+            for pm in &frames {
+                stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg berhenti: {e}"))?;
+            }
+            self.progress(opts, upto - start + 1, end - start + 1, t0);
+            f = upto + 1;
+        }
+        Ok(())
+    }
+
+    /// Tulis setiap frame sebagai PNG (dengan alpha). Nama file memakai nomor frame asli.
+    fn render_png_sequence(&self, opts: &RenderOptions, start: i64, end: i64) -> Result<(), String> {
+        let pattern = png_pattern(&opts.output);
+        if let Some(dir) = Path::new(&format_frame(&pattern, 0)).parent() {
+            if !dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            }
+        }
+        let props = self.merged_props(&opts.props);
+        let pool = self.pool(opts)?;
+        let chunk = (pool.current_num_threads() * 4) as i64;
+        let t0 = Instant::now();
+        let mut f = start;
+        while f <= end {
+            let upto = (f + chunk - 1).min(end);
+            pool.install(|| {
+                (f..=upto).into_par_iter().try_for_each(|i| {
+                    let path = format_frame(&pattern, i);
+                    self.render_with(i, &props).save_png(&path).map_err(|e| format!("{path}: {e}"))
+                })
+            })?;
+            self.progress(opts, upto - start + 1, end - start + 1, t0);
+            f = upto + 1;
+        }
+        if !opts.quiet {
+            eprintln!();
+        }
+        Ok(())
+    }
+}
+
+/// Ubah RGBA premultiplied → RGBA biasa (yang diharapkan ffmpeg untuk input `rgba`).
+fn demultiply(pm: &mut Pixmap) {
+    for p in pm.data_mut().chunks_exact_mut(4) {
+        let a = p[3] as u32;
+        if a != 0 && a != 255 {
+            for c in &mut p[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+}
+
+/// Tentukan pola nama file PNG: `dir/` → `dir/frame-%05d.png`; `x.png` → `x-%05d.png`;
+/// pola dengan `%0Nd` dipakai apa adanya.
+fn png_pattern(out: &Path) -> String {
+    let s = out.to_string_lossy().into_owned();
+    if s.contains('%') {
+        return s;
+    }
+    if s.ends_with('/') || s.ends_with('\\') || out.extension().is_none() {
+        return format!("{}/frame-%05d.png", s.trim_end_matches(['/', '\\']));
+    }
+    let stem = s.trim_end_matches(".png").trim_end_matches(".PNG");
+    format!("{stem}-%05d.png")
+}
+
+/// Isi `%0Nd` / `%d` dengan nomor frame.
+fn format_frame(pattern: &str, frame: i64) -> String {
+    let Some(i) = pattern.find('%') else { return pattern.to_string() };
+    let rest = &pattern[i + 1..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !rest[digits.len()..].starts_with('d') {
+        return pattern.to_string();
+    }
+    let width: usize = digits.trim_start_matches('0').parse().unwrap_or(0);
+    format!("{}{:0width$}{}", &pattern[..i], frame, &rest[digits.len() + 1..], width = width)
+}
+
+/// Codec/format output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    H265,
+    /// ProRes 422 HQ.
+    ProRes,
+    /// ProRes 4444 dengan alpha (video transparan).
+    ProRes4444,
+    /// VP8 (webm), mendukung alpha.
+    Vp8,
+    /// VP9 (webm), mendukung alpha.
+    Vp9,
+    Gif,
+    /// Satu PNG per frame (dengan alpha).
+    PngSequence,
+    Mp3,
+    Aac,
+    Wav,
+}
+
+impl Codec {
+    pub fn from_name(s: &str) -> Option<Codec> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "h264" | "x264" | "avc" => Codec::H264,
+            "h265" | "x265" | "hevc" => Codec::H265,
+            "prores" => Codec::ProRes,
+            "prores4444" | "prores-4444" => Codec::ProRes4444,
+            "vp8" => Codec::Vp8,
+            "vp9" => Codec::Vp9,
+            "gif" => Codec::Gif,
+            "png" | "png-sequence" | "png_sequence" => Codec::PngSequence,
+            "mp3" => Codec::Mp3,
+            "aac" => Codec::Aac,
+            "wav" => Codec::Wav,
+            _ => return None,
+        })
+    }
+
+    /// Tebak dari ekstensi. `.mov` memakai ProRes 4444 bila latar transparan.
+    pub fn from_path(p: &Path, transparent: bool) -> Codec {
+        let s = p.to_string_lossy();
+        if s.ends_with('/') || s.contains('%') {
+            return Codec::PngSequence;
+        }
+        match p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
+            Some("webm") => Codec::Vp9,
+            Some("gif") => Codec::Gif,
+            Some("mov") if transparent => Codec::ProRes4444,
+            Some("mov") => Codec::ProRes,
+            Some("png") | None => Codec::PngSequence,
+            Some("mp3") => Codec::Mp3,
+            Some("aac") | Some("m4a") => Codec::Aac,
+            Some("wav") => Codec::Wav,
+            _ => Codec::H264,
+        }
+    }
+
+    pub fn is_audio_only(self) -> bool {
+        matches!(self, Codec::Mp3 | Codec::Aac | Codec::Wav)
+    }
+
+    pub fn has_audio(self) -> bool {
+        !matches!(self, Codec::Gif | Codec::PngSequence)
+    }
+
+    /// Apakah codec ini bisa menyimpan transparansi.
+    pub fn supports_alpha(self) -> bool {
+        matches!(self, Codec::ProRes4444 | Codec::Vp8 | Codec::Vp9 | Codec::PngSequence | Codec::Gif)
+    }
+
+    fn video_args(self, transparent: bool) -> Vec<String> {
+        let alpha = transparent && self.supports_alpha();
+        let v: Vec<&str> = match self {
+            Codec::H264 => vec!["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-movflags", "+faststart"],
+            Codec::H265 => vec!["-c:v", "libx265", "-pix_fmt", "yuv420p", "-crf", "22", "-preset", "medium", "-tag:v", "hvc1", "-x265-params", "log-level=error", "-movflags", "+faststart"],
+            Codec::ProRes => vec!["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"],
+            Codec::ProRes4444 => vec!["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le", "-alpha_bits", "16"],
+            Codec::Vp8 => vec!["-c:v", "libvpx", "-b:v", "4M", "-crf", "10", "-auto-alt-ref", "0", "-pix_fmt", if alpha { "yuva420p" } else { "yuv420p" }],
+            Codec::Vp9 => vec!["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-auto-alt-ref", "0", "-pix_fmt", if alpha { "yuva420p" } else { "yuv420p" }],
+            Codec::Gif if alpha => vec!["-vf", "split[a][b];[a]palettegen=reserve_transparent=1[p];[b][p]paletteuse=alpha_threshold=128"],
+            Codec::Gif => vec!["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse"],
+            Codec::PngSequence | Codec::Mp3 | Codec::Aac | Codec::Wav => vec![],
+        };
+        v.into_iter().map(String::from).collect()
+    }
+
+    fn audio_args(self) -> &'static [&'static str] {
+        match self {
+            Codec::Vp8 | Codec::Vp9 => &["-c:a", "libopus", "-b:a", "160k"],
+            Codec::ProRes | Codec::ProRes4444 | Codec::Wav => &["-c:a", "pcm_s16le"],
+            Codec::Mp3 => &["-c:a", "libmp3lame", "-b:a", "192k"],
+            _ => &["-c:a", "aac", "-b:a", "192k"],
+        }
     }
 }
 
@@ -215,13 +407,15 @@ pub struct RenderOptions {
     pub props: HashMap<String, String>,
     /// Jumlah thread; `None` = semua core.
     pub concurrency: Option<usize>,
+    /// Paksa codec tertentu; `None` = tebak dari ekstensi output.
+    pub codec: Option<Codec>,
     pub ffmpeg: String,
     pub quiet: bool,
 }
 
 impl RenderOptions {
     pub fn new(output: impl Into<PathBuf>) -> Self {
-        Self { output: output.into(), frames: None, props: HashMap::new(), concurrency: None, ffmpeg: "ffmpeg".into(), quiet: false }
+        Self { output: output.into(), frames: None, props: HashMap::new(), concurrency: None, codec: None, ffmpeg: "ffmpeg".into(), quiet: false }
     }
 }
 
@@ -234,7 +428,10 @@ pub struct Project {
 const USAGE: &str = "\
 Pemakaian:
   <bin> list
-  <bin> render <id> [output.mp4|.webm|.gif] [--frames A-B] [--prop k=v]... [--concurrency N]
+  <bin> render <id> [output] [--codec C] [--frames A-B] [--prop k=v]... [--concurrency N]
+         output: .mp4 .mkv (H.264) · .mov (ProRes; 4444+alpha jika latar transparan) · .webm (VP9)
+                 .gif · folder/ atau x-%05d.png (deretan PNG) · .mp3 .m4a .wav (audio saja)
+         codec : h264 h265 prores prores4444 vp8 vp9 gif png mp3 aac wav
   <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
   <bin> all    [folder]            render semua komposisi ke folder (default: out/)
   <bin> studio [--port 3000] [--no-watch] [--build \"cargo build ...\"]
@@ -269,6 +466,7 @@ impl Project {
         let mut frames = None;
         let mut frame = 0i64;
         let mut concurrency = None;
+        let mut codec = None;
         let mut port = 3000u16;
         let mut watch = true;
         let mut build_cmd: Option<String> = None;
@@ -287,6 +485,10 @@ impl Project {
                     frames = Some((s.parse().map_err(|_| "frame awal bukan angka")?, e.parse().map_err(|_| "frame akhir bukan angka")?));
                 }
                 "--frame" => frame = val(a)?.parse().map_err(|_| "--frame bukan angka")?,
+                "--codec" => {
+                    let c = val(a)?;
+                    codec = Some(Codec::from_name(&c).ok_or_else(|| format!("codec tidak dikenal: {c}"))?);
+                }
                 "--no-watch" => watch = false,
                 "--build" => build_cmd = Some(val(a)?),
                 "--port" => port = val(a)?.parse().map_err(|_| "--port bukan angka")?,
@@ -318,7 +520,7 @@ impl Project {
                 let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}.mp4", c.id));
                 ensure_parent(&out)?;
                 let t0 = Instant::now();
-                c.render_video(&RenderOptions { frames, props, concurrency, ..RenderOptions::new(&out) })?;
+                c.render_video(&RenderOptions { frames, props, concurrency, codec, ..RenderOptions::new(&out) })?;
                 println!("✔ {out} ({:.1}s)", t0.elapsed().as_secs_f32());
                 Ok(())
             }

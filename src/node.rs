@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use tiny_skia::{Pixmap, Transform};
 
-use crate::effects::Effect;
+use crate::effects::{ColorMatrix, Effect};
 use crate::font::Font;
 use crate::video::Video;
 use crate::Ctx;
@@ -88,6 +88,9 @@ pub enum Align {
 /// Komponen = fungsi murni dari konteks frame ke pohon node.
 pub type Component = Arc<dyn Fn(&Ctx) -> Node + Send + Sync>;
 
+/// Pemetaan waktu: konteks luar → konteks untuk anak (`None` = tidak dirender).
+pub type TimeRemap = Arc<dyn Fn(&Ctx) -> Option<Ctx> + Send + Sync>;
+
 #[derive(Clone, Debug)]
 pub enum Shape {
     Rect { x: f32, y: f32, w: f32, h: f32, radius: f32 },
@@ -112,6 +115,8 @@ pub struct TextNode {
     pub letter_spacing: f32,
     /// Tampilkan hanya N karakter pertama (efek mesin ketik).
     pub max_chars: Option<usize>,
+    /// Lebar maksimum; teks otomatis turun baris (word wrap).
+    pub max_width: Option<f32>,
 }
 
 #[derive(Clone)]
@@ -140,6 +145,10 @@ pub enum Node {
     Video(VideoNode),
     /// Subtree yang dirender ke layer terpisah lalu diberi efek (blur, shadow).
     Effect { child: Box<Node>, effect: Effect },
+    /// Tampilkan `child` hanya di area alpha `mask` (atau di luarnya jika `invert`).
+    Mask { child: Box<Node>, mask: Box<Node>, invert: bool },
+    /// Petakan ulang waktu untuk `component` (dipakai `loop_sequence` & `freeze`).
+    Time { component: Component, remap: TimeRemap },
     /// Render `component` hanya di rentang `[from, from + duration)`;
     /// frame di dalamnya dimulai dari 0 (seperti `<Sequence>` di Remotion).
     Sequence { from: i64, duration: Option<i64>, component: Component },
@@ -188,6 +197,7 @@ pub fn text(s: impl Into<String>, font: &Font) -> Node {
         line_height: 1.2,
         letter_spacing: 0.0,
         max_chars: None,
+        max_width: None,
     })
 }
 
@@ -226,6 +236,47 @@ pub fn sequence_from(from: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static
     Node::Sequence { from, duration: None, component: Arc::new(f) }
 }
 
+/// `<Loop durationInFrames times>`: ulangi `f` setiap `duration` frame
+/// (`times = None` = tanpa henti). Frame di dalamnya selalu 0..duration.
+pub fn loop_sequence(duration: i64, times: Option<usize>, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
+    let duration = duration.max(1);
+    Node::Time {
+        component: Arc::new(f),
+        remap: Arc::new(move |ctx: &Ctx| {
+            if ctx.frame < 0 || times.is_some_and(|t| ctx.frame >= duration * t as i64) {
+                return None;
+            }
+            Some(Ctx { frame: ctx.frame.rem_euclid(duration), duration, ..ctx.clone() })
+        }),
+    }
+}
+
+/// `<Freeze frame>`: tampilkan `f` selalu pada frame tertentu.
+pub fn freeze(frame: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
+    Node::Time { component: Arc::new(f), remap: Arc::new(move |ctx: &Ctx| Some(Ctx { frame, ..ctx.clone() })) }
+}
+
+/// Interpolasi warna lewat beberapa titik (seperti `interpolateColors()`), di-clamp.
+///
+/// ```
+/// use rustmotion::prelude::*;
+/// let c = interpolate_colors(5.0, &[0.0, 10.0], &[Color::BLACK, Color::WHITE]);
+/// assert_eq!(c, Color::rgb(128, 128, 128));
+/// ```
+pub fn interpolate_colors(input: f32, input_range: &[f32], colors: &[Color]) -> Color {
+    assert!(input_range.len() >= 2 && input_range.len() == colors.len(), "input_range dan colors harus sama panjang (≥2)");
+    if input <= input_range[0] {
+        return colors[0];
+    }
+    for i in 0..input_range.len() - 1 {
+        if input <= input_range[i + 1] {
+            let t = (input - input_range[i]) / (input_range[i + 1] - input_range[i]);
+            return colors[i].mix(colors[i + 1], t);
+        }
+    }
+    *colors.last().unwrap()
+}
+
 /// Builder untuk `<Series>`: sequence yang diputar berurutan.
 #[derive(Default)]
 pub struct Series {
@@ -261,7 +312,7 @@ impl Series {
 // ----------------------------------------------------------------------------
 
 impl Node {
-    fn wrap(self, transform: Transform, opacity: f32) -> Node {
+    fn wrap_group(self, transform: Transform, opacity: f32) -> Node {
         Node::Group { children: vec![self], transform, opacity }
     }
 
@@ -329,6 +380,27 @@ impl Node {
         }
         self
     }
+    /// Teks otomatis turun baris pada lebar `width`.
+    pub fn wrap(mut self, width: f32) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.max_width = Some(width);
+        }
+        self
+    }
+    /// Atur ukuran font agar baris terlebar pas selebar `width` (seperti `fitText()`).
+    pub fn fit(mut self, width: f32) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.size = t.font.fit_size(&t.text, width);
+        }
+        self
+    }
+    /// Seperti [`Node::fit`] tapi tidak melebihi `max_size`.
+    pub fn fit_max(mut self, width: f32, max_size: f32) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.size = t.font.fit_size(&t.text, width).min(max_size);
+        }
+        self
+    }
     /// Efek mesin ketik: tampilkan hanya `n` karakter pertama.
     pub fn max_chars(mut self, n: usize) -> Node {
         if let Node::Text(t) = &mut self {
@@ -366,6 +438,67 @@ impl Node {
     pub fn shadow(self, color: Color, blur: f32, dx: f32, dy: f32) -> Node {
         Node::Effect { child: Box::new(self), effect: Effect::Shadow { color, blur, dx, dy } }
     }
+    // --- mask & clip ---
+    /// Tampilkan node hanya di area yang tertutup (alpha) `mask`.
+    pub fn mask(self, mask: Node) -> Node {
+        Node::Mask { child: Box::new(self), mask: Box::new(mask), invert: false }
+    }
+    /// Kebalikan [`Node::mask`]: sembunyikan area yang tertutup `mask`.
+    pub fn mask_inverted(self, mask: Node) -> Node {
+        Node::Mask { child: Box::new(self), mask: Box::new(mask), invert: true }
+    }
+    /// Potong ke persegi (bisa membulat) — seperti `overflow: hidden` + `border-radius`.
+    pub fn clip_rect(self, x: f32, y: f32, w: f32, h: f32, radius: f32) -> Node {
+        self.mask(rect(x, y, w, h).radius(radius).fill(Color::BLACK))
+    }
+    pub fn clip_circle(self, cx: f32, cy: f32, r: f32) -> Node {
+        self.mask(circle(cx, cy, r).fill(Color::BLACK))
+    }
+    pub fn clip_path(self, p: tiny_skia::Path) -> Node {
+        self.mask(path(p).fill(Color::BLACK))
+    }
+
+    // --- filter warna & blend ---
+    /// Terapkan matriks warna; filter berurutan digabung jadi satu pass.
+    pub fn color_matrix(self, m: ColorMatrix) -> Node {
+        match self {
+            Node::Effect { child, effect: Effect::ColorMatrix(prev) } => Node::Effect { child, effect: Effect::ColorMatrix(prev.then(m)) },
+            other => Node::Effect { child: Box::new(other), effect: Effect::ColorMatrix(m) },
+        }
+    }
+    /// CSS `brightness()`: 1 = asli.
+    pub fn brightness(self, v: f32) -> Node {
+        self.color_matrix(ColorMatrix::brightness(v))
+    }
+    /// CSS `contrast()`: 1 = asli.
+    pub fn contrast(self, v: f32) -> Node {
+        self.color_matrix(ColorMatrix::contrast(v))
+    }
+    /// CSS `saturate()`: 1 = asli.
+    pub fn saturate(self, v: f32) -> Node {
+        self.color_matrix(ColorMatrix::saturate(v))
+    }
+    /// CSS `grayscale()`: 0 = asli, 1 = hitam-putih.
+    pub fn grayscale(self, v: f32) -> Node {
+        self.color_matrix(ColorMatrix::grayscale(v))
+    }
+    /// CSS `sepia()`: 0 = asli.
+    pub fn sepia(self, v: f32) -> Node {
+        self.color_matrix(ColorMatrix::sepia(v))
+    }
+    /// CSS `hue-rotate()` dalam derajat.
+    pub fn hue_rotate(self, deg: f32) -> Node {
+        self.color_matrix(ColorMatrix::hue_rotate(deg))
+    }
+    /// CSS `invert()`: 0 = asli.
+    pub fn invert(self, v: f32) -> Node {
+        self.color_matrix(ColorMatrix::invert(v))
+    }
+    /// CSS `mix-blend-mode` (multiply, screen, overlay, difference, ...).
+    pub fn blend(self, mode: tiny_skia::BlendMode) -> Node {
+        Node::Effect { child: Box::new(self), effect: Effect::Blend(mode) }
+    }
+
     /// Pendaran (shadow tanpa offset).
     pub fn glow(self, color: Color, blur: f32) -> Node {
         self.shadow(color, blur, 0.0, 0.0)
@@ -373,7 +506,7 @@ impl Node {
 
     // --- transform & opacity (diterapkan sesuai urutan pemanggilan) ---
     pub fn translate(self, dx: f32, dy: f32) -> Node {
-        self.wrap(Transform::from_translate(dx, dy), 1.0)
+        self.wrap_group(Transform::from_translate(dx, dy), 1.0)
     }
     /// Skala relatif terhadap titik (cx, cy).
     pub fn scale_at(self, s: f32, cx: f32, cy: f32) -> Node {
@@ -381,17 +514,17 @@ impl Node {
     }
     pub fn scale_xy_at(self, sx: f32, sy: f32, cx: f32, cy: f32) -> Node {
         let t = Transform::from_translate(cx, cy).pre_scale(sx, sy).pre_translate(-cx, -cy);
-        self.wrap(t, 1.0)
+        self.wrap_group(t, 1.0)
     }
     /// Rotasi (derajat, searah jarum jam) terhadap titik (cx, cy).
     pub fn rotate_at(self, deg: f32, cx: f32, cy: f32) -> Node {
-        self.wrap(Transform::from_rotate_at(deg, cx, cy), 1.0)
+        self.wrap_group(Transform::from_rotate_at(deg, cx, cy), 1.0)
     }
     pub fn transform(self, t: Transform) -> Node {
-        self.wrap(t, 1.0)
+        self.wrap_group(t, 1.0)
     }
     pub fn opacity(self, o: f32) -> Node {
-        self.wrap(Transform::identity(), o.clamp(0.0, 1.0))
+        self.wrap_group(Transform::identity(), o.clamp(0.0, 1.0))
     }
 }
 

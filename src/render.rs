@@ -5,7 +5,7 @@ use tiny_skia::{
     Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
-use crate::effects::{gaussian_blur, tint, Effect};
+use crate::effects::{apply_color_matrix, gaussian_blur, tint, Effect};
 use crate::node::{Color, Node, Paint, Shape};
 use crate::Ctx;
 
@@ -147,7 +147,7 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             }
         }
         Node::Text(t) => {
-            if let Some(path) = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing) {
+            if let Some(path) = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width) {
                 if let Some(p) = sk_paint(&t.paint, opacity) {
                     pm.fill_path(&path, &p, FillRule::Winding, ts, None);
                 }
@@ -206,6 +206,43 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
                         layer.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
                     });
                 }
+                Effect::ColorMatrix(m) => {
+                    with_layer(pm, b, 0.0, 1.0, |layer, off| {
+                        draw(child, layer, off.pre_concat(ts), opacity, ctx);
+                        apply_color_matrix(layer, &m);
+                    });
+                }
+                Effect::Blend(mode) => {
+                    with_layer_blend(pm, b, 0.0, 1.0, mode, |layer, off| {
+                        draw(child, layer, off.pre_concat(ts), opacity, ctx);
+                    });
+                }
+            }
+        }
+        Node::Mask { child, mask, invert } => {
+            let Some(cb) = bounds(child, ts, ctx) else { return };
+            let area = if *invert {
+                cb
+            } else {
+                match bounds(mask, ts, ctx).and_then(|mb| intersect(cb, mb)) {
+                    Some(a) => a,
+                    None => return,
+                }
+            };
+            with_layer(pm, area, 0.0, 1.0, |layer, off| {
+                draw(child, layer, off.pre_concat(ts), opacity, ctx);
+                let Some(mut mpm) = Pixmap::new(layer.width(), layer.height()) else { return };
+                draw(mask, &mut mpm, off.pre_concat(ts), 1.0, ctx);
+                let mut m = tiny_skia::Mask::from_pixmap(mpm.as_ref(), tiny_skia::MaskType::Alpha);
+                if *invert {
+                    m.data_mut().iter_mut().for_each(|v| *v = 255 - *v);
+                }
+                layer.apply_mask(&m);
+            });
+        }
+        Node::Time { component, remap } => {
+            if let Some(c) = remap(ctx) {
+                draw(&component(&c), pm, ts, opacity, &c);
             }
         }
         Node::Sequence { from, duration, component } => {
@@ -222,6 +259,10 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
 
 fn union(a: Rect, b: Rect) -> Rect {
     Rect::from_ltrb(a.left().min(b.left()), a.top().min(b.top()), a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a)
+}
+
+fn intersect(a: Rect, b: Rect) -> Option<Rect> {
+    Rect::from_ltrb(a.left().max(b.left()), a.top().max(b.top()), a.right().min(b.right()), a.bottom().min(b.bottom()))
 }
 
 fn outset(r: Rect, m: f32) -> Rect {
@@ -259,7 +300,7 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
             Some(outset(b, stroke.as_ref().map_or(0.0, |s| s.1 / 2.0 * k) + 1.0))
         }
         Node::Text(t) => {
-            let p = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing)?;
+            let p = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width)?;
             path_bounds(p, ts).map(|b| outset(b, 1.0))
         }
         Node::Image { x, y, w, h, .. } => rect_bounds(*x, *y, *w, *h, ts),
@@ -269,6 +310,7 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
             let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
             Some(match *effect {
                 Effect::Blur(s) => outset(b, s * k * 3.0),
+                Effect::ColorMatrix(_) | Effect::Blend(_) => b,
                 Effect::Shadow { blur, dx, dy, .. } => {
                     let (ox, oy) = (ts.sx * dx + ts.kx * dy, ts.ky * dx + ts.sy * dy);
                     union(b, outset(translate_rect(b, ox, oy), blur * k * 3.0))
@@ -278,6 +320,14 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
         Node::Sequence { from, duration, component } => {
             let child = sequence_ctx(ctx, *from, *duration)?;
             bounds(&component(&child), ts, &child)
+        }
+        Node::Mask { child, mask, invert } => {
+            let cb = bounds(child, ts, ctx)?;
+            if *invert { Some(cb) } else { intersect(cb, bounds(mask, ts, ctx)?) }
+        }
+        Node::Time { component, remap } => {
+            let c = remap(ctx)?;
+            bounds(&component(&c), ts, &c)
         }
     }
 }
@@ -290,7 +340,7 @@ fn leaf_count(children: &[Node], cap: usize) -> usize {
             Node::Empty => 0,
             Node::Group { children, .. } => leaf_count(children, cap),
             Node::Shape { fill: Some(_), stroke: Some(_), .. } => 2,
-            Node::Effect { .. } | Node::Sequence { .. } => 2,
+            Node::Effect { .. } | Node::Sequence { .. } | Node::Mask { .. } | Node::Time { .. } => 2,
             _ => 1,
         };
         if n >= cap {
@@ -303,6 +353,10 @@ fn leaf_count(children: &[Node], cap: usize) -> usize {
 /// Render ke layer seluas `area` (dipotong ke kanvas + `margin`), lalu komposit dengan `opacity`.
 /// Closure menerima layer dan transform offset (perangkat → layer).
 fn with_layer(pm: &mut Pixmap, area: Rect, margin: f32, opacity: f32, f: impl FnOnce(&mut Pixmap, Transform)) {
+    with_layer_blend(pm, area, margin, opacity, tiny_skia::BlendMode::SourceOver, f)
+}
+
+fn with_layer_blend(pm: &mut Pixmap, area: Rect, margin: f32, opacity: f32, blend_mode: tiny_skia::BlendMode, f: impl FnOnce(&mut Pixmap, Transform)) {
     let l = area.left().floor().max(-margin);
     let t = area.top().floor().max(-margin);
     let r = area.right().ceil().min(pm.width() as f32 + margin);
@@ -312,7 +366,7 @@ fn with_layer(pm: &mut Pixmap, area: Rect, margin: f32, opacity: f32, f: impl Fn
     }
     let Some(mut layer) = Pixmap::new((r - l) as u32, (b - t) as u32) else { return };
     f(&mut layer, Transform::from_translate(-l, -t));
-    let paint = PixmapPaint { opacity, ..Default::default() };
+    let paint = PixmapPaint { opacity, blend_mode, ..Default::default() };
     pm.draw_pixmap(l as i32, t as i32, layer.as_ref(), &paint, Transform::identity(), None);
 }
 
@@ -339,7 +393,7 @@ mod tests {
     use std::sync::Arc;
 
     fn ctx() -> Ctx {
-        Ctx { frame: 0, fps: 30.0, width: 100, height: 100, duration: 10, props: Arc::new(HashMap::new()) }
+        Ctx { frame: 0, global_frame: 0, fps: 30.0, width: 100, height: 100, duration: 10, props: Arc::new(HashMap::new()) }
     }
 
     fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
@@ -357,6 +411,64 @@ mod tests {
         let overlap = px(&pm, 40, 40);
         assert_eq!(single[3], overlap[3], "single={single:?} overlap={overlap:?}");
         assert!((126..=129).contains(&single[3]));
+    }
+
+    #[test]
+    fn mask_clips_to_rounded_rect() {
+        let n = rect(0.0, 0.0, 100.0, 100.0).fill(Color::rgb(0, 200, 0)).clip_rect(20.0, 20.0, 60.0, 60.0, 20.0);
+        let mut pm = Pixmap::new(100, 100).unwrap();
+        draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
+        assert_eq!(px(&pm, 50, 50)[3], 255);
+        assert_eq!(px(&pm, 10, 10)[3], 0, "di luar clip");
+        assert_eq!(px(&pm, 21, 21)[3], 0, "sudut membulat terpotong");
+        let inv = rect(0.0, 0.0, 100.0, 100.0).fill(Color::rgb(0, 200, 0)).mask_inverted(crate::node::circle(50.0, 50.0, 20.0));
+        let mut pm = Pixmap::new(100, 100).unwrap();
+        draw(&inv, &mut pm, Transform::identity(), 1.0, &ctx());
+        assert_eq!(px(&pm, 50, 50)[3], 0);
+        assert_eq!(px(&pm, 5, 5)[3], 255);
+    }
+
+    #[test]
+    fn filters_and_blend() {
+        let n = rect(0.0, 0.0, 10.0, 10.0).fill(Color::rgb(255, 0, 0)).grayscale(1.0);
+        assert!(matches!(n, Node::Effect { .. }));
+        let mut pm = Pixmap::new(10, 10).unwrap();
+        draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
+        let p = px(&pm, 5, 5);
+        assert!(p[0] == p[1] && p[1] == p[2] && (50..=56).contains(&p[0]), "{p:?}");
+        // multiply: putih × merah = merah; biru × merah = hitam
+        let mut pm = Pixmap::new(10, 10).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
+        draw(&rect(0.0, 0.0, 10.0, 10.0).fill(Color::rgb(255, 0, 0)).blend(tiny_skia::BlendMode::Multiply), &mut pm, Transform::identity(), 1.0, &ctx());
+        assert_eq!(px(&pm, 5, 5), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn loop_and_freeze_remap_time() {
+        use crate::node::{freeze, loop_sequence};
+        use std::sync::atomic::{AtomicI64, Ordering};
+        let seen = Arc::new(AtomicI64::new(-1));
+        let s2 = seen.clone();
+        let n = loop_sequence(4, Some(2), move |c| {
+            s2.store(c.frame, Ordering::SeqCst);
+            Node::Empty
+        });
+        let mut pm = Pixmap::new(4, 4).unwrap();
+        let mut c = ctx();
+        c.frame = 6;
+        draw(&n, &mut pm, Transform::identity(), 1.0, &c);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        seen.store(-1, Ordering::SeqCst);
+        c.frame = 9; // melewati 2 kali ulang
+        draw(&n, &mut pm, Transform::identity(), 1.0, &c);
+        assert_eq!(seen.load(Ordering::SeqCst), -1);
+        let s3 = seen.clone();
+        let f = freeze(3, move |c| {
+            s3.store(c.frame, Ordering::SeqCst);
+            Node::Empty
+        });
+        draw(&f, &mut pm, Transform::identity(), 1.0, &c);
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
     }
 
     #[test]

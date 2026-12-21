@@ -165,7 +165,8 @@ fn write_volume_cmds(a: &Audio, label: &str, frames: i64, fps: f32, path: &std::
 /// Argumen input ffmpeg dan `-filter_complex` untuk mencampur semua track.
 /// Input video diasumsikan index 0; audio mulai index 1.
 /// Mengembalikan juga file sementara yang harus dihapus setelah render.
-pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
+/// Jika `with_base`, input 0 adalah trek senyap yang ikut dicampur (untuk ekspor audio saja).
+pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_base: bool) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
     let mut temps = Vec::new();
     let mut inputs = Vec::new();
     let mut filters = Vec::new();
@@ -209,9 +210,12 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64) -> (Ve
         labels += &format!("[a{n}]");
         n += 1;
     }
-    if n == 0 {
+    if with_base {
+        labels = format!("[0:a]{labels}");
+    } else if n == 0 {
         return (inputs, None, temps);
     }
-    filters.push(format!("{labels}amix=inputs={n}:normalize=0:dropout_transition=0[aout]"));
+    let count = n + with_base as usize;
+    filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[aout]"));
     (inputs, Some(filters.join(";")), temps)
 }

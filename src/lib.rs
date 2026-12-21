@@ -23,12 +23,15 @@ use std::sync::Arc;
 
 pub mod anim;
 pub mod audio;
+pub mod audio_viz;
 pub mod effects;
 pub mod font;
 pub mod node;
 pub mod project;
+pub mod random;
 pub mod render;
 pub mod studio;
+pub mod transitions;
 pub mod video;
 
 pub use tiny_skia;
@@ -39,6 +42,9 @@ pub use tiny_skia;
 pub struct Ctx {
     /// Frame saat ini, relatif terhadap `Sequence` terdekat.
     pub frame: i64,
+    /// Frame absolut di komposisi (tidak terpengaruh `Sequence`) — mis. untuk
+    /// menyinkronkan visualisasi audio dengan musik komposisi.
+    pub global_frame: i64,
     pub fps: f32,
     pub width: u32,
     pub height: u32,
@@ -75,6 +81,8 @@ impl Ctx {
     }
 }
 
+pub use random::{noise2d, noise3d, random, random_range};
+
 pub use anim::{
     interpolate, interpolate_clamped, interpolate_with, spring, spring_from_to, Easing, Extrapolate,
     InterpolateOptions, SpringConfig,
@@ -83,10 +91,14 @@ pub use anim::{
 pub mod prelude {
     pub use crate::anim::*;
     pub use crate::audio::Audio;
-    pub use crate::effects::Effect;
+    pub use crate::audio_viz::{AudioData, SpectrumOptions};
+    pub use crate::effects::{ColorMatrix, Effect};
     pub use crate::font::Font;
     pub use crate::video::Video;
     pub use crate::node::*;
     pub use crate::project::{Composition, Project, RenderOptions};
+    pub use crate::random::{noise2d, noise3d, random, random_range};
+    pub use crate::transitions::{Presentation, TransitionSeries};
+    pub use tiny_skia::BlendMode;
     pub use crate::Ctx;
 }

@@ -20,6 +20,14 @@ Frame dirender paralel (rayon + tiny-skia) lalu di-encode oleh **ffmpeg**.
 | `<Audio>`                              | `.audio(Audio::new("a.mp3").from(30).volume(0.8).fade_out(1.0))` |
 | `<OffthreadVideo>`                     | `video(&Video::open("a.mp4")?, x, y, w, h).start_from(60)` |
 | CSS `filter: blur()` / `drop-shadow()` | `.blur(8.0)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` |
+| CSS `filter` warna, `mix-blend-mode`   | `.grayscale(1.0) .sepia() .hue_rotate(deg) .brightness() .contrast() .saturate() .invert()`, `.blend(BlendMode::Screen)` |
+| `overflow: hidden`, `clip-path`, mask  | `.clip_rect(x, y, w, h, radius)`, `.clip_circle(..)`, `.clip_path(..)`, `.mask(node)`, `.mask_inverted(node)` |
+| `<TransitionSeries>` (`@remotion/transitions`) | `TransitionSeries::new().then(..).transition(Presentation::slide_from_right(), 20).then(..)` |
+| `<Loop>`, `<Freeze>`                   | `loop_sequence(durasi, Some(kali), \|ctx\| ..)`, `freeze(frame, \|ctx\| ..)` |
+| `interpolateColors()`                  | `interpolate_colors(x, &[0.0, 30.0], &[warna1, warna2])` |
+| `random(seed)`, `@remotion/noise`      | `random("seed")`, `random_range(seed, a, b)`, `noise2d(seed, x, y)`, `noise3d(seed, x, y, z)` |
+| `visualizeAudio()`, waveform           | `AudioData::load(path)?.spectrum(frame, fps, SpectrumOptions::bars(32))`, `.waveform(..)`, `.volume(..)` |
+| `fitText()`, `measureText()`, word wrap| `.fit(lebar)`, `.fit_max(lebar, maks)`, `.wrap(lebar)`, `font.measure_text(..)` |
 
 ## Kebutuhan
 - Rust 1.75+
@@ -39,7 +47,18 @@ cargo run --release --example showcase -- studio                       # preview
 
 Contoh `showcase` membuat sendiri aset demo (video uji & musik) di `out/assets/` memakai ffmpeg.
 
-Output: `.mp4`/`.mov`/`.mkv` (H.264), `.webm` (VP9), `.gif`.
+## Format output
+| Output | Codec | Alpha |
+|---|---|---|
+| `.mp4`, `.mkv` | H.264 (`--codec h265` untuk HEVC) | – |
+| `.mov` | ProRes 422 HQ; **ProRes 4444** bila latar transparan (`--codec prores4444`) | ✔ |
+| `.webm` | VP9 (`--codec vp8` juga bisa) | ✔ |
+| `.gif` | palet optimal | ✔ (1-bit) |
+| `folder/`, `x.png`, `x-%04d.png` | deretan PNG (nama = nomor frame) | ✔ |
+| `.mp3`, `.m4a`, `.wav` | audio saja (campuran semua track) | – |
+
+Video transparan: `Composition::new(..).background(Color::TRANSPARENT)` lalu render ke `.mov`,
+`.webm`, atau PNG. Contoh: `render Overlay out/overlay.mov` (lower third untuk editor video).
 
 ## Contoh minimal
 
@@ -123,12 +142,40 @@ urutan bidi (RTL/LTR campuran) via **unicode-bidi**. Font punya rantai fallback:
 `Font::load("a.ttf")?.fallback(&Font::load("noto-arabic.ttf")?)`. `Font::system_sans` otomatis
 menambahkan fallback berjangkauan luas (DejaVu/Noto) bila ada.
 
+## Transisi
+```rust
+let s = TransitionSeries::new()
+    .then(80, scene_a)
+    .transition(Presentation::slide_from_right(), 20)        // fade, slide, wipe, clock_wipe,
+    .then(80, scene_b)                                       // iris, zoom, flip, custom
+    .transition_with(Presentation::wipe(Direction::FromLeft), 15, Easing::Linear)
+    .then(60, scene_c);
+let total = s.total();  // 80 + 80 + 60 − 20 − 15 (transisi tumpang-tindih seperti Remotion)
+```
+
+## Keacakan & noise
+`random(seed)` deterministik (hasil sama di setiap frame, thread, dan mesin). Seed bisa string, angka,
+atau tuple: `random(("partikel", i))`. `noise2d`/`noise3d` menghasilkan nilai halus −1..1;
+pakai `z = waktu` untuk gerak yang mengalir.
+
+## Visualisasi audio
+```rust
+let musik = AudioData::load("musik.mp3")?;            // decode sekali, di-cache
+let bars  = musik.spectrum(ctx.global_frame, ctx.fps, SpectrumOptions::bars(64)); // 0..1, frekuensi rendah dulu
+let level = musik.volume(ctx.global_frame, ctx.fps);  // RMS 0..1
+let wave  = musik.waveform(ctx.global_frame, ctx.fps, 160, 0.08);
+```
+`ctx.global_frame` adalah frame absolut komposisi, sehingga tetap sinkron dengan musik walau
+dipakai di dalam `Sequence`/transisi.
+
 ## Primitif
 - Bentuk: `rect` (+ `.radius`), `circle`, `line`, `polygon`, `arc`, `path`
 - Teks: `text(s, &font)` + `.size .at .align .line_height .letter_spacing .max_chars` (efek mesin ketik), multi-baris dengan `\n`
 - Paint: `Color` (`hex`, `with_alpha`, `mix`), `Paint::linear`, `Paint::radial`
 - Modifier (berlaku sesuai urutan panggil): `.fill .stroke .translate .scale_at .rotate_at .opacity .transform`
-- Video/efek: `video(..)`, `.start_from .playback_rate .looped`, `.blur .shadow .glow`
+- Video/efek: `video(..)`, `.start_from .playback_rate .looped`, `.blur .shadow .glow`, filter warna, `.blend`
+- Mask: `.clip_rect .clip_circle .clip_path .mask .mask_inverted`
+- Waktu: `sequence`, `Series`, `TransitionSeries`, `loop_sequence`, `freeze`
 - Font: `Font::load(path)`, `Font::find(&[..])`, `.fallback(&font)`, `Font::system_sans(bold)` (bisa ditimpa env `RUSTMOTION_FONT`)
 
 ## Struktur
@@ -137,7 +184,10 @@ src/anim.rs     interpolate, Easing, spring
 src/node.rs     pohon scene + builder API
 src/font.rs     shaping (rustybuzz) + bidi + fallback → path vektor
 src/render.rs   rasterisasi (tiny-skia)
-src/effects.rs  blur gaussian, tint bayangan
+src/effects.rs  blur gaussian, bayangan, matriks warna
+src/transitions.rs TransitionSeries + presentasi
+src/random.rs   random(seed), noise2d/noise3d
+src/audio_viz.rs decode audio, FFT spektrum, waveform, RMS
 src/video.rs    decoder video streaming (ffmpeg) + cache
 src/audio.rs    track audio → filter_complex ffmpeg
 src/studio.rs   server preview + src/studio.html (UI)

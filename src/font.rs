@@ -174,6 +174,80 @@ impl Font {
         self.shape_line(line, size, letter_spacing).1
     }
 
+    /// Pecah teks menjadi baris-baris yang lebarnya ≤ `max_width` (word wrap).
+    /// `\n` tetap memaksa baris baru; kata yang terlalu panjang dipecah per karakter.
+    pub fn wrap(&self, text: &str, size: f32, max_width: f32, letter_spacing: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        for para in text.split('\n') {
+            let mut line = String::new();
+            // Token = spasi di depan + satu kata, agar spasi asli dipertahankan.
+            let mut tokens: Vec<String> = Vec::new();
+            let mut cur = String::new();
+            let mut in_word = false;
+            for ch in para.chars() {
+                if ch.is_whitespace() && in_word {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+                in_word |= !ch.is_whitespace();
+                cur.push(ch);
+            }
+            if !cur.is_empty() {
+                tokens.push(cur);
+            }
+            for tok in tokens {
+                let candidate = format!("{line}{tok}");
+                if line.is_empty() || self.measure(candidate.trim_end(), size, letter_spacing) <= max_width {
+                    line = candidate;
+                } else {
+                    lines.push(line.trim_end().to_string());
+                    line = tok.trim_start().to_string();
+                }
+                // Kata tunggal yang lebih lebar dari max_width: pecah per karakter.
+                while self.measure(line.trim_end(), size, letter_spacing) > max_width && line.chars().count() > 1 {
+                    let mut head = String::new();
+                    for ch in line.chars() {
+                        let next = format!("{head}{ch}");
+                        if !head.is_empty() && self.measure(&next, size, letter_spacing) > max_width {
+                            break;
+                        }
+                        head = next;
+                    }
+                    let rest: String = line.chars().skip(head.chars().count()).collect();
+                    lines.push(head);
+                    line = rest;
+                    if line.is_empty() {
+                        break;
+                    }
+                }
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        lines
+    }
+
+    /// Ukuran kotak teks (lebar, tinggi) — seperti `measureText()` di `@remotion/layout-utils`.
+    pub fn measure_text(&self, text: &str, size: f32, line_height: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32) {
+        let lines = self.lines(text, size, letter_spacing, max_width);
+        let w = lines.iter().map(|l| self.measure(l, size, letter_spacing)).fold(0.0, f32::max);
+        let h = if lines.is_empty() { 0.0 } else { size + (lines.len() - 1) as f32 * size * line_height };
+        (w, h)
+    }
+
+    /// Ukuran font terbesar agar baris terlebar muat di `max_width` (seperti `fitText()`).
+    pub fn fit_size(&self, text: &str, max_width: f32) -> f32 {
+        let probe = 100.0;
+        let w = text.split('\n').map(|l| self.measure(l, probe, 0.0)).fold(0.0, f32::max);
+        if w <= 0.0 { probe } else { probe * max_width / w }
+    }
+
+    fn lines(&self, text: &str, size: f32, letter_spacing: f32, max_width: Option<f32>) -> Vec<String> {
+        match max_width {
+            Some(mw) => self.wrap(text, size, mw, letter_spacing),
+            None => text.split('\n').map(String::from).collect(),
+        }
+    }
+
     /// Ubah teks (boleh multi-baris dengan `\n`) jadi satu `Path`.
     /// `(x, y)` = titik atas kotak teks; horizontalnya kiri/tengah/kanan sesuai `align`.
     #[allow(clippy::too_many_arguments)]
@@ -186,12 +260,13 @@ impl Font {
         align: Align,
         line_height: f32,
         letter_spacing: f32,
+        max_width: Option<f32>,
     ) -> Option<Path> {
         let primary = self.face(0);
         let ascender = primary.ascender() as f32 * size / primary.units_per_em() as f32;
         let faces: Vec<rustybuzz::Face> = (0..self.faces.len()).map(|i| self.face(i)).collect();
         let mut pb = PathBuilder::new();
-        for (i, line) in text.split('\n').enumerate() {
+        for (i, line) in self.lines(text, size, letter_spacing, max_width).iter().enumerate() {
             let (glyphs, width) = self.shape_line(line, size, letter_spacing);
             let start = match align {
                 Align::Left => x,
@@ -254,6 +329,33 @@ mod tests {
 
     fn dejavu() -> Option<Font> {
         Font::find(WIDE).ok()
+    }
+
+    #[test]
+    fn wrap_respects_width() {
+        let Some(f) = dejavu() else { return };
+        let text = "Rustmotion membuat video dengan kode Rust yang cepat dan aman";
+        let lines = f.wrap(text, 40.0, 400.0, 0.0);
+        assert!(lines.len() >= 3, "{lines:?}");
+        for l in &lines {
+            assert!(f.measure(l, 40.0, 0.0) <= 400.0, "{l}");
+            assert_eq!(l, l.trim());
+        }
+        assert_eq!(lines.join(" "), text);
+        // Kata sangat panjang dipecah per karakter.
+        let long = f.wrap("Supercalifragilisticexpialidocious", 40.0, 200.0, 0.0);
+        assert!(long.len() > 1 && long.iter().all(|l| f.measure(l, 40.0, 0.0) <= 200.0));
+        // \n tetap dihormati.
+        assert_eq!(f.wrap("a\nb", 40.0, 1000.0, 0.0), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn fit_size_fills_width() {
+        let Some(f) = dejavu() else { return };
+        let s = f.fit_size("Judul Besar", 800.0);
+        assert!((f.measure("Judul Besar", s, 0.0) - 800.0).abs() < 1.0);
+        let (w, h) = f.measure_text("satu dua tiga empat", 40.0, 1.5, 0.0, Some(150.0));
+        assert!(w <= 150.0 && h > 40.0 * 2.0);
     }
 
     #[test]

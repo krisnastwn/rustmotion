@@ -73,7 +73,11 @@
     <div class="spacer"></div>
     <div class="render">
       <div class="row">
-        <select id="format"><option>mp4</option><option>webm</option><option>gif</option></select>
+        <select id="format">
+          <option value="mp4">mp4 (H.264)</option><option value="mov">mov (ProRes)</option>
+          <option value="webm">webm (VP9)</option><option value="gif">gif</option>
+          <option value="png">PNG per frame</option><option value="mp3">mp3 (audio)</option><option value="wav">wav (audio)</option>
+        </select>
         <button class="primary" id="renderBtn">Render</button>
       </div>
       <div id="renderStatus"></div>

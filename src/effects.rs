@@ -11,6 +11,130 @@ pub enum Effect {
     Blur(f32),
     /// Drop shadow seperti CSS `drop-shadow(dx dy blur color)`.
     Shadow { color: Color, blur: f32, dx: f32, dy: f32 },
+    /// Matriks warna 4×5 (baris R,G,B,A; kolom ke-5 = offset), domain 0..1, alpha tidak premultiplied.
+    /// Dibuat lewat [`ColorMatrix`]: brightness, contrast, saturate, grayscale, sepia, hue-rotate, invert.
+    ColorMatrix(ColorMatrix),
+    /// Komposit subtree ke latar dengan blend mode (multiply, screen, overlay, ...).
+    Blend(tiny_skia::BlendMode),
+}
+
+/// Matriks warna 4×5 (definisi sama dengan CSS Filter Effects).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorMatrix(pub [f32; 20]);
+
+impl ColorMatrix {
+    pub const IDENTITY: ColorMatrix = ColorMatrix([
+        1.0, 0.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ]);
+
+    fn rgb(m: [f32; 9], off: [f32; 3]) -> Self {
+        ColorMatrix([
+            m[0], m[1], m[2], 0.0, off[0], //
+            m[3], m[4], m[5], 0.0, off[1], //
+            m[6], m[7], m[8], 0.0, off[2], //
+            0.0, 0.0, 0.0, 1.0, 0.0,
+        ])
+    }
+
+    /// 1 = asli, 0 = hitam, >1 lebih terang.
+    pub fn brightness(b: f32) -> Self {
+        Self::rgb([b, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, b], [0.0; 3])
+    }
+    /// 1 = asli, 0 = abu-abu rata, >1 lebih kontras.
+    pub fn contrast(c: f32) -> Self {
+        let o = 0.5 - 0.5 * c;
+        Self::rgb([c, 0.0, 0.0, 0.0, c, 0.0, 0.0, 0.0, c], [o; 3])
+    }
+    /// 1 = asli, 0 = hitam-putih, >1 lebih jenuh.
+    pub fn saturate(s: f32) -> Self {
+        Self::rgb(
+            [
+                0.2126 + 0.7874 * s, 0.7152 - 0.7152 * s, 0.0722 - 0.0722 * s,
+                0.2126 - 0.2126 * s, 0.7152 + 0.2848 * s, 0.0722 - 0.0722 * s,
+                0.2126 - 0.2126 * s, 0.7152 - 0.7152 * s, 0.0722 + 0.9278 * s,
+            ],
+            [0.0; 3],
+        )
+    }
+    /// 0 = asli, 1 = hitam-putih penuh.
+    pub fn grayscale(g: f32) -> Self {
+        Self::saturate(1.0 - g.clamp(0.0, 1.0))
+    }
+    /// 0 = asli, 1 = sepia penuh.
+    pub fn sepia(s: f32) -> Self {
+        let s = s.clamp(0.0, 1.0);
+        let i = 1.0 - s;
+        Self::rgb(
+            [
+                0.393 + 0.607 * i, 0.769 - 0.769 * i, 0.189 - 0.189 * i,
+                0.349 - 0.349 * i, 0.686 + 0.314 * i, 0.168 - 0.168 * i,
+                0.272 - 0.272 * i, 0.534 - 0.534 * i, 0.131 + 0.869 * i,
+            ],
+            [0.0; 3],
+        )
+    }
+    /// Putar rona warna (derajat).
+    pub fn hue_rotate(deg: f32) -> Self {
+        let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
+        Self::rgb(
+            [
+                0.213 + c * 0.787 - s * 0.213, 0.715 - c * 0.715 - s * 0.715, 0.072 - c * 0.072 + s * 0.928,
+                0.213 - c * 0.213 + s * 0.143, 0.715 + c * 0.285 + s * 0.140, 0.072 - c * 0.072 - s * 0.283,
+                0.213 - c * 0.213 - s * 0.787, 0.715 - c * 0.715 + s * 0.715, 0.072 + c * 0.928 + s * 0.072,
+            ],
+            [0.0; 3],
+        )
+    }
+    /// 0 = asli, 1 = negatif penuh.
+    pub fn invert(v: f32) -> Self {
+        let k = 1.0 - 2.0 * v.clamp(0.0, 1.0);
+        Self::rgb([k, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, k], [v.clamp(0.0, 1.0); 3])
+    }
+
+    /// Gabungkan: hasilnya = terapkan `self` dulu, lalu `next`.
+    pub fn then(self, next: ColorMatrix) -> ColorMatrix {
+        let (a, b) = (next.0, self.0);
+        let mut o = [0.0f32; 20];
+        for r in 0..4 {
+            for c in 0..5 {
+                let mut v = if c == 4 { a[r * 5 + 4] } else { 0.0 };
+                for k in 0..4 {
+                    v += a[r * 5 + k] * b[k * 5 + c];
+                }
+                o[r * 5 + c] = v;
+            }
+        }
+        ColorMatrix(o)
+    }
+
+    /// Terapkan ke satu warna RGBA (0..1, tidak premultiplied).
+    pub fn apply(&self, px: [f32; 4]) -> [f32; 4] {
+        let m = &self.0;
+        std::array::from_fn(|r| {
+            (m[r * 5] * px[0] + m[r * 5 + 1] * px[1] + m[r * 5 + 2] * px[2] + m[r * 5 + 3] * px[3] + m[r * 5 + 4]).clamp(0.0, 1.0)
+        })
+    }
+}
+
+/// Terapkan matriks warna ke pixmap premultiplied (paralel).
+pub fn apply_color_matrix(pm: &mut Pixmap, m: &ColorMatrix) {
+    pm.data_mut().par_chunks_mut(4 * 256).for_each(|chunk| {
+        for p in chunk.chunks_exact_mut(4) {
+            if p[3] == 0 {
+                continue;
+            }
+            let a = p[3] as f32 / 255.0;
+            let px = [p[0] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[2] as f32 / 255.0 / a, a];
+            let [r, g, b, na] = m.apply(px.map(|v| v.min(1.0)));
+            p[0] = (r * na * 255.0).round() as u8;
+            p[1] = (g * na * 255.0).round() as u8;
+            p[2] = (b * na * 255.0).round() as u8;
+            p[3] = (na * 255.0).round() as u8;
+        }
+    });
 }
 
 /// Blur gaussian in-place pada pixmap premultiplied.
@@ -142,6 +266,22 @@ mod tests {
 #[cfg(test)]
 mod more_tests {
     use super::*;
+
+    #[test]
+    fn color_matrices_match_css() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let g = ColorMatrix::grayscale(1.0).apply(red);
+        assert!((g[0] - 0.2126).abs() < 1e-3 && (g[1] - 0.2126).abs() < 1e-3);
+        assert_eq!(ColorMatrix::invert(1.0).apply([0.2, 0.4, 0.6, 1.0]).map(|v| (v * 10.0).round()), [8.0, 6.0, 4.0, 10.0]);
+        let h = ColorMatrix::hue_rotate(360.0).apply([0.3, 0.6, 0.9, 1.0]);
+        assert!((h[0] - 0.3).abs() < 1e-3 && (h[2] - 0.9).abs() < 1e-3);
+        // Komposisi = terapkan berurutan.
+        let px = [0.3, 0.5, 0.7, 1.0];
+        let a = ColorMatrix::contrast(1.5).then(ColorMatrix::brightness(0.8));
+        let seq = ColorMatrix::brightness(0.8).apply(ColorMatrix::contrast(1.5).apply(px));
+        let fused = a.apply(px);
+        for i in 0..4 { assert!((seq[i] - fused[i]).abs() < 1e-5); }
+    }
 
     #[test]
     fn fast_blur_close_to_exact() {
