@@ -359,8 +359,9 @@ pub fn homography(from: [(f32, f32); 4], to: [(f32, f32); 4]) -> Option<[f64; 9]
         for r in 0..8 {
             if r != c {
                 let f = a[r][c] / a[c][c];
-                for k in c..9 {
-                    a[r][k] -= f * a[c][k];
+                let pivot = a[c];
+                for (k, v) in a[r].iter_mut().enumerate().skip(c) {
+                    *v -= f * pivot[k];
                 }
             }
         }

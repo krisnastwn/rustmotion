@@ -40,6 +40,11 @@
   main { display: flex; align-items: center; justify-content: center; min-height: 0; min-width: 0; padding: 20px; position: relative;
     background-image: radial-gradient(#1a1e28 1px, transparent 1px); background-size: 16px 16px; }
   canvas { max-width: 100%; max-height: 100%; box-shadow: 0 10px 40px rgba(0,0,0,.5); background: #000; }
+  canvas.checker { background: repeating-conic-gradient(#3a3f4b 0% 25%, #23272f 0% 50%) 50% / 20px 20px; }
+  .zoomwrap { overflow-x: auto; overflow-y: hidden; }
+  .zoominner { min-width: 100%; }
+  .propbtns { display: flex; gap: 6px; padding: 0 16px 6px; }
+  .propbtns button { flex: 1; font-size: 11px; padding: 4px 6px; }
   .hud { position: absolute; top: 12px; right: 16px; color: var(--muted); font: 11px ui-monospace, monospace; text-align: right; }
   footer { background: var(--panel); border-top: 1px solid var(--line); padding: 10px 16px 14px; }
   .controls { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
@@ -91,6 +96,10 @@
     <h3>Props</h3>
     <div class="props" id="props"><span class="empty">—</span></div>
     <div class="props"><span class="err" id="propsErr"></span></div>
+    <div class="propbtns">
+      <button id="saveProps" title="Write these values to rustmotion.props.json; they become the defaults for render and Studio">Save as default</button>
+      <button id="resetProps" title="Remove the saved values and go back to the defaults in code">Reset</button>
+    </div>
     <div class="spacer"></div>
     <div class="render">
       <div class="row">
@@ -118,18 +127,20 @@
       <button id="next" title="Next frame (→)">▶︎</button>
       <button id="loop" title="Loop (L)">🔁</button>
       <button id="mute" title="Sound (M)">🔊</button>
+      <button id="checker" title="Checkerboard behind transparent areas (T)">▦</button>
       <span class="time" id="time"></span>
       <label>Quality
         <select id="scale">
           <option value="0.25">25%</option><option value="0.5" selected>50%</option><option value="1">100%</option>
         </select>
       </label>
-      <span class="kbd">Space play · ←/→ frame · Shift = 10 frames · Home start</span>
+      <label>Zoom <input type="range" id="zoom" min="1" max="20" step="0.5" value="1" style="width:90px"></label>
+      <span class="kbd">Space play · ←/→ frame · Shift = 10 frames · Home start · +/- zoom</span>
     </div>
-    <div class="timeline">
+    <div class="timeline zoomwrap" id="zoomwrap"><div class="zoominner" id="zoominner">
       <input type="range" id="scrub" min="0" max="0" value="0">
       <div class="tracks" id="tracks"><div class="playhead" id="playhead"></div><div id="seqs"></div><div id="audioTracks"></div></div>
-    </div>
+    </div></div>
   </footer>
 </div>
 <script>
@@ -137,7 +148,7 @@ const $ = (id) => document.getElementById(id);
 const canvas = $('view'), g = canvas.getContext('2d');
 const S = {
   comps: [], comp: null, frame: 0, playing: false, loop: true, muted: false,
-  props: {}, scale: 0.5, startTime: 0, startFrame: 0,
+  props: {}, scale: 0.5, startTime: 0, startFrame: 0, zoom: 1, checker: false,
   cache: new Map(), pending: new Set(), inflight: 0, lastDrawn: -1, renderMs: 0, audios: [],
 };
 const MAX_INFLIGHT = 6, LOOKAHEAD = 24, CACHE_MAX = 400;
@@ -197,6 +208,10 @@ function draw() {
   $('time').textContent = `${fmtTime(S.frame)} / ${fmtTime(S.comp.duration)}   frame ${S.frame} / ${S.comp.duration - 1}`;
   $('scrub').value = S.frame;
   $('playhead').style.left = `calc(${(S.frame + 0.5) / S.comp.duration * 100}% - 1px)`;
+  if (S.playing && S.zoom > 1) { // keep the playhead in view
+    const w = $('zoomwrap'), x = (S.frame + 0.5) / S.comp.duration * $('zoominner').scrollWidth;
+    if (x < w.scrollLeft || x > w.scrollLeft + w.clientWidth) w.scrollLeft = x - w.clientWidth * 0.1;
+  }
   document.querySelectorAll('#seqs span').forEach(sp => sp.classList.toggle('on', S.frame >= +sp.dataset.from && S.frame < +sp.dataset.to));
   $('hud').textContent = `${S.comp.width}×${S.comp.height} @ ${S.comp.fps}fps · render ${S.renderMs.toFixed(1)}ms · cache ${S.cache.size}`;
 }
@@ -215,7 +230,8 @@ function buildAudio() {
     const q = new URLSearchParams({ comp: S.comp.id, i });
     for (const [k, v] of Object.entries(S.props)) q.set('p.' + k, v);
     const el = new Audio('/audio?' + q);
-    el.preload = 'auto'; el.loop = t.loop;
+    el.preload = 'auto'; el.loop = t.loop; el.preservesPitch = true;
+    el.defaultPlaybackRate = el.playbackRate = t.rate || 1;
     return { t, el };
   });
   const tr = $('audioTracks'); tr.innerHTML = '';
@@ -240,7 +256,8 @@ function syncAudio(force) {
     const inside = S.playing && !S.muted && S.frame >= t.from && S.frame < t.end;
     if (!inside) { if (!el.paused) el.pause(); continue; }
     el.volume = gainAt(t, S.frame);
-    let want = t.trimStart + (S.frame - t.from) / S.comp.fps;
+    if (el.playbackRate !== (t.rate || 1)) el.playbackRate = t.rate || 1;
+    let want = t.trimStart + (S.frame - t.from) / S.comp.fps * (t.rate || 1);
     if (t.loop && el.duration) want %= el.duration;
     if (el.paused || force || Math.abs(el.currentTime - want) > 0.25) el.currentTime = want;
     if (el.paused) el.play().catch(() => {});
@@ -447,6 +464,24 @@ $('loop').onclick = () => { S.loop = !S.loop; $('loop').style.opacity = S.loop ?
 $('mute').onclick = () => { S.muted = !S.muted; $('mute').textContent = S.muted ? '🔇' : '🔊'; syncAudio(true); };
 $('scrub').oninput = (e) => setFrame(+e.target.value, true);
 $('scale').onchange = (e) => { S.scale = +e.target.value; clearCache(); pump(); };
+function setZoom(z) {
+  S.zoom = Math.max(1, Math.min(20, z)); $('zoom').value = S.zoom;
+  const w = $('zoomwrap'), centre = (w.scrollLeft + w.clientWidth / 2) / $('zoominner').scrollWidth;
+  $('zoominner').style.width = (S.zoom * 100) + '%';
+  w.scrollLeft = centre * $('zoominner').scrollWidth - w.clientWidth / 2;
+}
+$('zoom').oninput = (e) => setZoom(+e.target.value);
+$('zoomwrap').addEventListener('wheel', (e) => { if (e.ctrlKey || e.metaKey) { e.preventDefault(); setZoom(S.zoom * (e.deltaY < 0 ? 1.25 : 0.8)); } }, { passive: false });
+$('checker').onclick = () => { S.checker = !S.checker; canvas.classList.toggle('checker', S.checker); $('checker').style.opacity = S.checker ? 1 : .5; };
+$('checker').style.opacity = .5;
+async function propsAction(kind) {
+  const r = await (await fetch(`/api/props/${kind}?` + propsQuery(), { method: 'POST' })).json();
+  $('renderStatus').textContent = r.ok ? (kind === 'save' ? '✔ Props saved to rustmotion.props.json' : '✔ Saved props removed') : '✖ ' + r.error;
+  if (r.ok && kind === 'reset') await loadComps(null);
+  else if (r.ok) S.comps = await (await fetch('/api/compositions')).json();
+}
+$('saveProps').onclick = () => propsAction('save');
+$('resetProps').onclick = () => propsAction('reset');
 $('renderBtn').onclick = async () => {
   const st = $('renderStatus');
   st.textContent = '';
@@ -464,24 +499,25 @@ async function pollJobs() {
   let list = [];
   try { list = await (await fetch('/api/jobs', { cache: 'no-store' })).json(); } catch (e) {}
   const box = $('jobs'); box.innerHTML = '';
-  for (const j of list.slice(0, 4)) {
+  for (const j of list.slice(0, 6)) {
     const el = document.createElement('div'); el.className = 'job ' + j.state;
     const pct = j.total ? Math.round(j.done / j.total * 100) : 0;
     const label = {
+      queued: `… ${j.comp}: waiting in the queue`,
       running: `⏳ ${j.comp}: ${j.done}/${j.total} (${pct}%) · ${j.fps.toFixed(0)} fps`,
       done: `✔ ${j.output} (${j.seconds.toFixed(1)}s)`,
       error: `✖ ${j.comp}: ${j.error}`,
       cancelled: `■ ${j.comp}: cancelled`,
     }[j.state];
     el.innerHTML = `<div class="line"><span>${esc(label)}</span></div><div class="bar"><i style="width:${j.state === 'running' ? pct : 100}%"></i></div>`;
-    if (j.state === 'running') {
+    if (j.state === 'running' || j.state === 'queued') {
       const b = document.createElement('button'); b.textContent = 'Cancel';
       b.onclick = () => fetch('/api/jobs/cancel?job=' + j.id, { method: 'POST' }).then(pollJobs);
       el.querySelector('.line').appendChild(b);
     }
     box.appendChild(el);
   }
-  if (list.some(j => j.state === 'running')) jobsTimer = setTimeout(pollJobs, 400);
+  if (list.some(j => j.state === 'running' || j.state === 'queued')) jobsTimer = setTimeout(pollJobs, 400);
 }
 
 document.addEventListener('keydown', (e) => {
@@ -494,6 +530,9 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'End') setFrame(S.comp.duration - 1, true);
   else if (e.key === 'l') $('loop').click();
   else if (e.key === 'm') $('mute').click();
+  else if (e.key === 't') $('checker').click();
+  else if (e.key === '+' || e.key === '=') setZoom(S.zoom * 1.5);
+  else if (e.key === '-') setZoom(S.zoom / 1.5);
 });
 init();
 </script>

@@ -227,7 +227,7 @@ impl Composition {
             if m.width == 0 || m.height == 0 {
                 return Err(format!("calculate_metadata: invalid size {}x{}", m.width, m.height));
             }
-            if !(m.fps > 0.0) {
+            if m.fps.is_nan() || m.fps <= 0.0 {
                 return Err(format!("calculate_metadata: invalid fps {}", m.fps));
             }
             if m.duration < 1 {
@@ -241,6 +241,17 @@ impl Composition {
         Ok((c, Arc::new(props)))
     }
 
+    /// Motion blur for the whole composition (like wrapping it in `<CameraMotionBlur>`).
+    /// See [`crate::node::motion_blur`].
+    pub fn motion_blur(mut self, samples: u32, shutter_angle: f32) -> Self {
+        let inner = self.component.clone();
+        self.component = Arc::new(move |_: &Ctx| {
+            let inner = inner.clone();
+            crate::node::motion_blur(samples, shutter_angle, move |c| inner(c))
+        });
+        self
+    }
+
     /// Add an audio track (see [`Audio`]).
     pub fn audio(mut self, a: Audio) -> Self {
         self.audio.push(a);
@@ -248,7 +259,7 @@ impl Composition {
     }
 
     fn ctx(&self, frame: i64, props: &Arc<HashMap<String, String>>) -> Ctx {
-        Ctx { frame, global_frame: frame, fps: self.fps, width: self.width, height: self.height, duration: self.duration, props: props.clone() }
+        Ctx { frame, global_frame: frame, sub: 0.0, fps: self.fps, width: self.width, height: self.height, duration: self.duration, props: props.clone() }
     }
 
     pub(crate) fn merged_props(&self, overrides: &HashMap<String, String>) -> Arc<HashMap<String, String>> {
@@ -304,14 +315,23 @@ impl Composition {
         if start > end || end >= self.duration || start < 0 {
             return Err(format!("frame range {start}-{end} is invalid (duration {})", self.duration));
         }
+        if !(opts.scale > 0.0 && opts.scale.is_finite()) {
+            return Err(format!("scale must be > 0 (got {})", opts.scale));
+        }
         let transparent = self.background.a < 255;
         let codec = opts.codec.unwrap_or_else(|| Codec::from_path(&opts.output, transparent));
+        let nth = opts.every_nth_frame.max(1) as i64;
+        let frames: Vec<i64> = (start..=end).step_by(nth as usize).collect();
         if codec == Codec::PngSequence {
-            return self.render_png_sequence(opts, props, start, end);
+            return self.render_png_sequence(opts, props, &frames);
         }
         let audio_only = codec.is_audio_only();
-        let frames_total = end - start + 1;
-        let secs = frames_total as f32 / self.fps;
+        if audio_only && opts.muted {
+            return Err("--muted cannot be used with an audio-only output".into());
+        }
+        let secs = (end - start + 1) as f32 / self.fps;
+        let (w, h) = self.output_size(opts.scale);
+        let out_fps = self.fps / nth as f32;
 
         let mut args: Vec<String> = ["-y", "-loglevel", "error"].map(String::from).to_vec();
         if audio_only {
@@ -320,13 +340,14 @@ impl Composition {
             args.extend(["-f", "lavfi", "-t", &format!("{full:.4}"), "-i", "anullsrc=r=44100:cl=stereo"].map(String::from));
         } else {
             args.extend(["-f", "rawvideo", "-pix_fmt", "rgba"].map(String::from));
-            args.extend(["-s".into(), format!("{}x{}", self.width, self.height), "-r".into(), format!("{}", self.fps), "-i".into(), "-".into()]);
+            args.extend(["-s".into(), format!("{w}x{h}"), "-r".into(), format!("{out_fps}"), "-i".into(), "-".into()]);
         }
         let mut temp_files = Vec::new();
-        if codec.has_audio() && (audio_only || !self.audio.is_empty()) {
+        let tracks = if opts.muted { Vec::new() } else { self.all_audio(props) };
+        if codec.has_audio() && (audio_only || !tracks.is_empty()) {
             // Mix with the composition's original timing (fades and volume_fn stay intact), then cut
             // the mix to the rendered range — identical to a slice of the full render.
-            let (inputs, filter, temps) = audio::ffmpeg_args(&self.audio, self.fps, self.duration, audio_only, start as f32 / self.fps);
+            let (inputs, filter, temps) = audio::ffmpeg_args(&tracks, self.fps, self.duration, audio_only, start as f32 / self.fps);
             temp_files = temps;
             if let Some(filter) = filter {
                 args.extend(inputs);
@@ -340,7 +361,15 @@ impl Composition {
             }
         }
         if !audio_only {
-            args.extend(codec.video_args(transparent));
+            let encoder = match (&opts.encoder, opts.hardware) {
+                (Some(e), _) => Some(e.clone()),
+                (None, true) => hardware_encoder(&opts.ffmpeg, codec),
+                _ => None,
+            };
+            if opts.hardware && encoder.is_none() && !opts.quiet {
+                eprintln!("  (no working hardware encoder for {codec:?}; using the software encoder)");
+            }
+            args.extend(codec.video_args(transparent, opts, encoder.as_deref(), (w, h)));
         }
         args.push(opts.output.to_string_lossy().into_owned());
 
@@ -350,7 +379,7 @@ impl Composition {
             .spawn()
             .map_err(|e| format!("failed to run ffmpeg ({}): {e}", opts.ffmpeg))?;
 
-        let result = if audio_only { Ok(()) } else { self.pipe_frames(&mut child, opts, props, start, end, transparent) };
+        let result = if audio_only { Ok(()) } else { self.pipe_frames(&mut child, opts, props, &frames, transparent) };
         if result.is_err() {
             let _ = child.kill();
         }
@@ -373,6 +402,19 @@ impl Composition {
         Ok(())
     }
 
+    /// Output size in pixels for a scale factor.
+    pub fn output_size(&self, scale: f32) -> (u32, u32) {
+        (((self.width as f32 * scale).round() as u32).max(1), ((self.height as f32 * scale).round() as u32).max(1))
+    }
+
+    /// The composition's audio tracks plus the soundtracks of its video layers
+    /// (unless a layer is `.muted()`).
+    pub fn all_audio(&self, props: &Arc<HashMap<String, String>>) -> Vec<Audio> {
+        let mut v = self.audio.clone();
+        v.extend(crate::timeline::video_audio(self, props));
+        v
+    }
+
     fn pool(&self, opts: &RenderOptions) -> Result<rayon::ThreadPool, String> {
         rayon::ThreadPoolBuilder::new().num_threads(opts.concurrency.unwrap_or(0)).build().map_err(|e| e.to_string())
     }
@@ -392,20 +434,18 @@ impl Composition {
     }
 
     /// Render in parallel per chunk, sending frames in order to ffmpeg's stdin.
-    fn pipe_frames(&self, child: &mut std::process::Child, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, start: i64, end: i64, transparent: bool) -> Result<(), String> {
+    fn pipe_frames(&self, child: &mut std::process::Child, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, frames: &[i64], transparent: bool) -> Result<(), String> {
         let mut stdin = child.stdin.take().ok_or("ffmpeg stdin is not available")?;
         let pool = self.pool(opts)?;
-        let chunk = (pool.current_num_threads() * 4) as i64;
+        let chunk = pool.current_num_threads() * 4;
         let t0 = Instant::now();
-        let mut f = start;
-        while f <= end {
+        let mut done = 0;
+        for part in frames.chunks(chunk) {
             opts.check_cancel()?;
-            let upto = (f + chunk - 1).min(end);
-            let frames: Vec<Pixmap> = pool.install(|| {
-                (f..=upto)
-                    .into_par_iter()
-                    .map(|i| {
-                        let mut pm = self.render_with(i, props);
+            let rendered: Vec<Pixmap> = pool.install(|| {
+                part.par_iter()
+                    .map(|&i| {
+                        let mut pm = self.render_scaled(i, props, opts.scale);
                         if transparent {
                             demultiply(&mut pm);
                         }
@@ -413,17 +453,17 @@ impl Composition {
                     })
                     .collect()
             });
-            for pm in &frames {
+            for pm in &rendered {
                 stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg stopped: {e}"))?;
             }
-            self.progress(opts, upto - start + 1, end - start + 1, t0);
-            f = upto + 1;
+            done += part.len();
+            self.progress(opts, done as i64, frames.len() as i64, t0);
         }
         Ok(())
     }
 
     /// Write each frame as a PNG (with alpha). File names use the original frame number.
-    fn render_png_sequence(&self, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, start: i64, end: i64) -> Result<(), String> {
+    fn render_png_sequence(&self, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, frames: &[i64]) -> Result<(), String> {
         let pattern = png_pattern(&opts.output);
         if let Some(dir) = Path::new(&format_frame(&pattern, 0)).parent() {
             if !dir.as_os_str().is_empty() {
@@ -431,36 +471,41 @@ impl Composition {
             }
         }
         let pool = self.pool(opts)?;
-        let chunk = (pool.current_num_threads() * 4) as i64;
+        let chunk = pool.current_num_threads() * 4;
         let t0 = Instant::now();
-        let mut f = start;
-        while f <= end {
+        let mut done = 0;
+        for part in frames.chunks(chunk) {
             opts.check_cancel()?;
-            let upto = (f + chunk - 1).min(end);
             pool.install(|| {
-                (f..=upto).into_par_iter().try_for_each(|i| {
+                part.par_iter().try_for_each(|&i| {
                     let path = format_frame(&pattern, i);
-                    self.render_with(i, props).save_png(&path).map_err(|e| format!("{path}: {e}"))
+                    self.render_scaled(i, props, opts.scale).save_png(&path).map_err(|e| format!("{path}: {e}"))
                 })
             })?;
-            self.progress(opts, upto - start + 1, end - start + 1, t0);
-            f = upto + 1;
+            done += part.len();
+            self.progress(opts, done as i64, frames.len() as i64, t0);
         }
         if !opts.quiet {
             eprintln!();
         }
         // A PNG sequence can't carry audio: write audio.wav in the same folder
         // (same start and duration as the rendered frame range).
-        if !self.audio.is_empty() && opts.sequence_audio {
+        if opts.sequence_audio && !opts.muted && !self.all_audio(props).is_empty() {
             let dir = Path::new(&format_frame(&pattern, 0)).parent().map(Path::to_path_buf).unwrap_or_default();
             let wav = dir.join("audio.wav");
-            self.render_resolved(&RenderOptions { output: wav.clone(), codec: Some(Codec::Wav), quiet: true, on_progress: None, ..opts.clone() }, props)?;
+            let range = (frames[0], *frames.last().unwrap());
+            self.render_resolved(&RenderOptions { output: wav.clone(), codec: Some(Codec::Wav), quiet: true, on_progress: None, frames: Some(range), every_nth_frame: 1, ..opts.clone() }, props)?;
             if !opts.quiet {
                 eprintln!("  + audio: {}", wav.display());
             }
         }
         Ok(())
     }
+}
+
+/// Convert premultiplied RGBA → plain RGBA in place (what ffmpeg and `ImageData` expect).
+pub fn demultiply_pixmap(pm: &mut Pixmap) {
+    demultiply(pm)
 }
 
 /// Convert premultiplied RGBA → plain RGBA (what ffmpeg expects for `rgba` input).
@@ -572,7 +617,7 @@ impl Codec {
         matches!(self, Codec::ProRes4444 | Codec::Vp8 | Codec::Vp9 | Codec::PngSequence | Codec::Gif)
     }
 
-    fn video_args(self, transparent: bool) -> Vec<String> {
+    fn video_args(self, transparent: bool, o: &RenderOptions, encoder: Option<&str>, (w, h): (u32, u32)) -> Vec<String> {
         let alpha = transparent && self.supports_alpha();
         let v: Vec<&str> = match self {
             Codec::H264 => vec!["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-movflags", "+faststart"],
@@ -585,7 +630,66 @@ impl Codec {
             Codec::Gif => vec!["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse"],
             Codec::PngSequence | Codec::Mp3 | Codec::Aac | Codec::Wav => vec![],
         };
-        v.into_iter().map(String::from).collect()
+        let mut v: Vec<String> = v.into_iter().map(String::from).collect();
+        let set = |v: &mut Vec<String>, key: &str, val: Option<String>| {
+            let pos = v.iter().position(|a| a == key);
+            match (pos, val) {
+                (Some(i), Some(val)) => v[i + 1] = val,
+                (Some(i), None) => {
+                    v.drain(i..i + 2);
+                }
+                (None, Some(val)) => {
+                    v.push(key.into());
+                    v.push(val);
+                }
+                (None, None) => {}
+            }
+        };
+        match encoder {
+            Some(e) if matches!(self, Codec::H264 | Codec::H265) && !e.starts_with("libx26") => {
+                // Hardware encoders: a quality flag of their own, no x264/x265 options.
+                v = vec!["-c:v".into(), e.into(), "-pix_fmt".into(), if e.contains("videotoolbox") { "nv12".into() } else { "yuv420p".into() }];
+                if let Some(b) = &o.bitrate {
+                    v.extend(["-b:v".into(), b.clone()]);
+                } else {
+                    let crf = o.crf.unwrap_or(if self == Codec::H264 { 20 } else { 24 }) as i32;
+                    if e.contains("nvenc") {
+                        v.extend(["-rc".into(), "vbr".into(), "-cq".into(), crf.to_string(), "-b:v".into(), "0".into()]);
+                    } else if e.contains("qsv") {
+                        v.extend(["-global_quality".into(), crf.to_string()]);
+                    } else if e.contains("videotoolbox") {
+                        v.extend(["-q:v".into(), (100 - crf * 2).clamp(1, 100).to_string()]);
+                    } else if e.contains("amf") {
+                        v.extend(["-rc".into(), "cqp".into(), "-qp_i".into(), crf.to_string(), "-qp_p".into(), crf.to_string()]);
+                    }
+                }
+                if self == Codec::H265 {
+                    v.extend(["-tag:v".into(), "hvc1".into()]);
+                }
+                v.extend(["-movflags".into(), "+faststart".into()]);
+            }
+            other => {
+                if let Some(e) = other {
+                    set(&mut v, "-c:v", Some(e.into()));
+                }
+                if let Some(c) = o.crf {
+                    if v.iter().any(|a| a == "-crf") {
+                        set(&mut v, "-crf", Some(c.to_string()));
+                    }
+                }
+                if let Some(b) = &o.bitrate {
+                    if !matches!(self, Codec::Gif | Codec::ProRes | Codec::ProRes4444) {
+                        set(&mut v, "-crf", None);
+                        set(&mut v, "-b:v", Some(b.clone()));
+                    }
+                }
+            }
+        }
+        // 4:2:0 needs even dimensions.
+        if matches!(self, Codec::H264 | Codec::H265 | Codec::Vp8 | Codec::Vp9) && !alpha && (w % 2 == 1 || h % 2 == 1) {
+            v.extend(["-vf".into(), "crop=trunc(iw/2)*2:trunc(ih/2)*2".into()]);
+        }
+        v
     }
 
     fn audio_args(self) -> &'static [&'static str] {
@@ -596,6 +700,33 @@ impl Codec {
             _ => &["-c:a", "aac", "-b:a", "192k"],
         }
     }
+}
+
+/// Find a hardware encoder that actually works here (a 1-frame test encode); cached.
+pub fn hardware_encoder(ffmpeg: &str, codec: Codec) -> Option<String> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(String, u8), Option<String>>>> = OnceLock::new();
+    let base = match codec {
+        Codec::H264 => "h264",
+        Codec::H265 => "hevc",
+        _ => return None,
+    };
+    let key = (ffmpeg.to_string(), codec as u8);
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().ok()?.get(&key) {
+        return v.clone();
+    }
+    let suffixes: &[&str] = if cfg!(target_os = "macos") { &["videotoolbox"] } else if cfg!(windows) { &["nvenc", "qsv", "amf"] } else { &["nvenc", "qsv"] };
+    let found = suffixes.iter().map(|s| format!("{base}_{s}")).find(|enc| {
+        Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=256x256:d=0.1", "-frames:v", "1", "-c:v", enc, "-f", "null", "-"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    cache.lock().ok()?.insert(key, found.clone());
+    found
 }
 
 /// Render progress, sent to [`RenderOptions::on_progress`].
@@ -628,6 +759,20 @@ pub struct RenderOptions {
     pub on_progress: Option<ProgressFn>,
     /// Set to `true` to cancel a running render.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Quality (Constant Rate Factor) for H.264/H.265/VP8/VP9; `None` = codec default.
+    pub crf: Option<u8>,
+    /// Target video bitrate, e.g. `"8M"` (overrides `crf`).
+    pub bitrate: Option<String>,
+    /// Output scale: 2.0 = twice the resolution, 0.5 = half (like `--scale`).
+    pub scale: f32,
+    /// Leave out all audio.
+    pub muted: bool,
+    /// Render only every n-th frame (output fps = fps / n), like `--every-nth-frame`.
+    pub every_nth_frame: u32,
+    /// Explicit ffmpeg encoder, e.g. `h264_nvenc`, `hevc_videotoolbox`.
+    pub encoder: Option<String>,
+    /// Use a hardware encoder when one works on this machine (falls back to software).
+    pub hardware: bool,
 }
 
 impl std::fmt::Debug for RenderOptions {
@@ -643,6 +788,13 @@ impl std::fmt::Debug for RenderOptions {
             .field("quiet", &self.quiet)
             .field("on_progress", &self.on_progress.is_some())
             .field("cancel", &self.cancel)
+            .field("crf", &self.crf)
+            .field("bitrate", &self.bitrate)
+            .field("scale", &self.scale)
+            .field("muted", &self.muted)
+            .field("every_nth_frame", &self.every_nth_frame)
+            .field("encoder", &self.encoder)
+            .field("hardware", &self.hardware)
             .finish()
     }
 }
@@ -660,7 +812,19 @@ impl RenderOptions {
             quiet: false,
             on_progress: None,
             cancel: None,
+            crf: None,
+            bitrate: None,
+            scale: 1.0,
+            muted: false,
+            every_nth_frame: 1,
+            encoder: None,
+            hardware: false,
         }
+    }
+
+    /// A copy of these options writing to another file.
+    pub fn with_output(&self, output: impl Into<PathBuf>) -> Self {
+        Self { output: output.into(), ..self.clone() }
     }
 
     /// Progress callback.
@@ -671,9 +835,67 @@ impl RenderOptions {
 
     fn check_cancel(&self) -> Result<(), String> {
         match &self.cancel {
-            Some(c) if c.load(Ordering::Relaxed) => Err("render dibatalkan".into()),
+            Some(c) if c.load(Ordering::Relaxed) => Err("render cancelled".into()),
             _ => Ok(()),
         }
+    }
+}
+
+/// File where Studio's "Save as default" stores props (in the working folder).
+pub const SAVED_PROPS_FILE: &str = "rustmotion.props.json";
+
+/// Saved default props per composition id (empty if the file is missing).
+pub fn load_saved_props() -> HashMap<String, HashMap<String, String>> {
+    let Ok(s) = std::fs::read_to_string(SAVED_PROPS_FILE) else { return HashMap::new() };
+    let Ok(serde_json::Value::Object(m)) = serde_json::from_str::<serde_json::Value>(&s) else { return HashMap::new() };
+    m.into_iter()
+        .filter_map(|(id, v)| {
+            let obj = v.as_object()?;
+            Some((id, obj.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect()))
+        })
+        .collect()
+}
+
+/// Save (or with `None`, remove) the default props of one composition.
+pub fn save_props(id: &str, props: Option<&HashMap<String, String>>) -> Result<(), String> {
+    let mut all = load_saved_props();
+    match props {
+        Some(p) => {
+            all.insert(id.to_string(), p.clone());
+        }
+        None => {
+            all.remove(id);
+        }
+    }
+    let mut ids: Vec<&String> = all.keys().collect();
+    ids.sort();
+    let obj: serde_json::Map<String, serde_json::Value> = ids
+        .into_iter()
+        .map(|id| {
+            let mut keys: Vec<(&String, &String)> = all[id].iter().collect();
+            keys.sort();
+            (id.clone(), serde_json::Value::Object(keys.into_iter().map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone()))).collect()))
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(obj)).map_err(|e| e.to_string())?;
+    std::fs::write(SAVED_PROPS_FILE, text + "\n").map_err(|e| format!("{SAVED_PROPS_FILE}: {e}"))
+}
+
+impl Composition {
+    /// Replace default prop values (e.g. ones saved from Studio). Values that fail
+    /// validation are skipped with a warning.
+    pub fn with_defaults(mut self, values: &HashMap<String, String>) -> Self {
+        for (k, v) in values {
+            if let Some(spec) = self.schema.iter_mut().find(|s| &s.key == k) {
+                if let Err(e) = spec.validate(v) {
+                    eprintln!("  warning: saved prop ignored for {}: {e}", self.id);
+                    continue;
+                }
+                spec.default = v.clone();
+            }
+            self.default_props.insert(k.clone(), v.clone());
+        }
+        self
     }
 }
 
@@ -687,12 +909,17 @@ const USAGE: &str = "\
 Usage:
   <bin> list
   <bin> render <id> [output] [--codec C] [--frames A-B] [--prop k=v]... [--concurrency N]
+         quality: --crf N · --bitrate 8M · --scale 2 · --muted · --every-nth-frame N
+                  --encoder h264_nvenc · --hw (use a working hardware encoder, else software)
+         shard  : --shard I/N renders part I of N (video only) — for several machines, then `merge`
          output: .mp4 .mkv (H.264) · .mov (ProRes; 4444+alpha if the background is transparent) · .webm (VP9)
                  .gif · folder/ or x-%05d.png (PNG sequence) · .mp3 .m4a .wav (audio only)
          codec : h264 h265 prores prores4444 vp8 vp9 gif png mp3 aac wav
          PNG   : audio is written to <folder>/audio.wav (disable with --no-audio)
   <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
   <bin> all    [folder]            render all compositions to a folder (default: out/)
+  <bin> merge  <id> <output> <part>... [--prop k=v]...
+                                   join shard renders (in order) and add the composition's audio
   <bin> studio [--port 3000] [--no-watch] [--build \"cargo build ...\"]
                                    interactive browser preview (automatic hot reload)";
 
@@ -710,10 +937,21 @@ impl Project {
         self.compositions.iter().find(|c| c.id == id)
     }
 
-    /// Run the CLI with the process arguments.
+    /// Apply the props saved from Studio ([`SAVED_PROPS_FILE`]) as defaults.
+    pub fn with_saved_props(mut self) -> Self {
+        let saved = load_saved_props();
+        self.compositions = self.compositions.into_iter().map(|c| match saved.get(&c.id) {
+            Some(v) => c.with_defaults(v),
+            None => c,
+        }).collect();
+        self
+    }
+
+    /// Run the CLI with the process arguments (props saved from Studio become the defaults).
     pub fn run(self) {
+        let this = self.with_saved_props();
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if let Err(e) = self.run_with(&args) {
+        if let Err(e) = this.run_with(&args) {
             eprintln!("error: {e}\n\n{USAGE}");
             std::process::exit(1);
         }
@@ -730,6 +968,8 @@ impl Project {
         let mut port = 3000u16;
         let mut watch = true;
         let mut build_cmd: Option<String> = None;
+        let mut quality = RenderOptions::new("");
+        let mut shard: Option<(usize, usize)> = None;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -749,11 +989,27 @@ impl Project {
                     let c = val(a)?;
                     codec = Some(Codec::from_name(&c).ok_or_else(|| format!("unknown codec: {c}"))?);
                 }
+                "--crf" => quality.crf = Some(val(a)?.parse().map_err(|_| "--crf must be a number 0-63")?),
+                "--bitrate" => quality.bitrate = Some(val(a)?),
+                "--scale" => quality.scale = val(a)?.parse().map_err(|_| "--scale is not a number")?,
+                "--muted" => quality.muted = true,
+                "--every-nth-frame" => quality.every_nth_frame = val(a)?.parse().map_err(|_| "--every-nth-frame is not a number")?,
+                "--encoder" => quality.encoder = Some(val(a)?),
+                "--hw" => quality.hardware = true,
+                "--shard" => {
+                    let v = val(a)?;
+                    let (i, n) = v.split_once('/').ok_or("--shard format must be I/N, e.g. 1/4")?;
+                    let (i, n): (usize, usize) = (i.parse().map_err(|_| "--shard I is not a number")?, n.parse().map_err(|_| "--shard N is not a number")?);
+                    if n == 0 || i == 0 || i > n {
+                        return Err(format!("--shard {v}: need 1 <= I <= N"));
+                    }
+                    shard = Some((i, n));
+                }
                 "--no-watch" => watch = false,
                 "--no-audio" => sequence_audio = false,
                 "--build" => build_cmd = Some(val(a)?),
-                "--port" => port = val(a)?.parse().map_err(|_| "--port bukan angka")?,
-                "--concurrency" => concurrency = Some(val(a)?.parse().map_err(|_| "--concurrency bukan angka")?),
+                "--port" => port = val(a)?.parse().map_err(|_| "--port is not a number")?,
+                "--concurrency" => concurrency = Some(val(a)?.parse().map_err(|_| "--concurrency is not a number")?),
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     return Ok(());
@@ -799,7 +1055,16 @@ impl Project {
                 let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}.mp4", c.id));
                 ensure_parent(&out)?;
                 let t0 = Instant::now();
-                c.render_video(&RenderOptions { frames, props, concurrency, codec, sequence_audio, ..RenderOptions::new(&out) })?;
+                let mut frames = frames;
+                let mut muted = quality.muted;
+                if let Some((i, n)) = shard {
+                    let resolved = c.resolve(&props)?.0;
+                    let range = frames.unwrap_or((0, resolved.duration - 1));
+                    frames = Some(shard_range(range, i, n).ok_or_else(|| format!("shard {i}/{n} is empty: the range has fewer frames than shards"))?);
+                    // Audio is added once by `merge` (no gaps at the joins).
+                    muted = true;
+                }
+                c.render_video(&RenderOptions { frames, props, concurrency, codec, sequence_audio, muted, ..quality.with_output(&out) })?;
                 println!("✔ {out} ({:.1}s)", t0.elapsed().as_secs_f32());
                 Ok(())
             }
@@ -816,7 +1081,7 @@ impl Project {
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 for c in &self.compositions {
                     let out = format!("{dir}/{}.mp4", c.id);
-                    c.render_video(&RenderOptions { props: props.clone(), concurrency, ..RenderOptions::new(&out) })?;
+                    c.render_video(&RenderOptions { props: props.clone(), concurrency, ..quality.with_output(&out) })?;
                     println!("✔ {out}");
                 }
                 Ok(())
@@ -842,8 +1107,87 @@ impl Project {
                     }
                 }
             }
+            Some("merge") => {
+                let c = comp(positional.get(1))?;
+                let out = positional.get(2).ok_or("merge needs an output file")?;
+                let parts = &positional[3.min(positional.len())..];
+                if parts.is_empty() {
+                    return Err("merge needs the shard files, in order".into());
+                }
+                ensure_parent(out)?;
+                c.merge(parts, Path::new(out), &props, &quality.ffmpeg)?;
+                println!("✔ {out}");
+                Ok(())
+            }
             Some(other) => Err(format!("unknown command: {other}")),
         }
+    }
+}
+
+/// Frames of shard `i` (1-based) out of `n` for an inclusive range — contiguous, sizes differ by at most 1.
+///
+/// ```
+/// use rustmotion::project::shard_range;
+/// assert_eq!(shard_range((0, 9), 1, 3), Some((0, 2)));
+/// assert_eq!(shard_range((0, 9), 2, 3), Some((3, 5)));
+/// assert_eq!(shard_range((0, 9), 3, 3), Some((6, 9)));
+/// ```
+pub fn shard_range((start, end): (i64, i64), i: usize, n: usize) -> Option<(i64, i64)> {
+    let total = end - start + 1;
+    if n == 0 || i == 0 || i > n || total < n as i64 {
+        return None;
+    }
+    let (n, i) = (n as i64, i as i64 - 1);
+    let a = start + total * i / n;
+    let b = start + total * (i + 1) / n - 1;
+    Some((a, b))
+}
+
+impl Composition {
+    /// Join shard renders (same codec, made with `--shard`) without re-encoding the video,
+    /// then add the composition's audio once — like the merge step of Remotion Lambda.
+    pub fn merge(&self, parts: &[String], out: &Path, props: &HashMap<String, String>, ffmpeg: &str) -> Result<(), String> {
+        let (c, props) = self.resolve(props)?;
+        let dir = std::env::temp_dir().join(format!("rustmotion-merge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let list = dir.join("parts.txt");
+        let mut txt = String::new();
+        for p in parts {
+            let abs = std::fs::canonicalize(p).map_err(|e| format!("{p}: {e}"))?;
+            txt += &format!("file '{}'\n", abs.to_string_lossy().replace('\\', "/").replace('\'', "'\\''"));
+        }
+        std::fs::write(&list, txt).map_err(|e| e.to_string())?;
+        let run = |args: Vec<String>| -> Result<(), String> {
+            let st = Command::new(ffmpeg).args(&args).status().map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+            if st.success() { Ok(()) } else { Err(format!("ffmpeg exited with status {st}")) }
+        };
+        let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+        let joined = dir.join(format!("joined.{ext}"));
+        let mut args: Vec<String> = ["-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"].map(String::from).to_vec();
+        args.push(list.to_string_lossy().into_owned());
+        args.extend(["-c", "copy"].map(String::from));
+        args.push(joined.to_string_lossy().into_owned());
+        let result = (|| {
+            run(args)?;
+            let tracks = c.all_audio(&props);
+            let codec = Codec::from_path(out, c.background.a < 255);
+            if tracks.is_empty() || !codec.has_audio() {
+                std::fs::copy(&joined, out).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            let wav = dir.join("audio.wav");
+            c.render_resolved(&RenderOptions { output: wav.clone(), codec: Some(Codec::Wav), quiet: true, ffmpeg: ffmpeg.into(), ..RenderOptions::new("") }, &props)?;
+            let mut a: Vec<String> = ["-y", "-loglevel", "error", "-i"].map(String::from).to_vec();
+            a.push(joined.to_string_lossy().into_owned());
+            a.push("-i".into());
+            a.push(wav.to_string_lossy().into_owned());
+            a.extend(["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-shortest"].map(String::from));
+            a.extend(codec.audio_args().iter().map(|s| s.to_string()));
+            a.push(out.to_string_lossy().into_owned());
+            run(a)
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        result
     }
 }
 

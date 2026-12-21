@@ -92,6 +92,10 @@ impl Video {
     pub fn path(&self) -> &str {
         &self.inner.path
     }
+    /// Whether the file has an audio stream (via ffprobe; cached).
+    pub fn has_audio(&self) -> bool {
+        crate::audio::has_audio_stream(&self.inner.path)
+    }
 
     /// Fetch frame number `index` (at rate `fps`). `None` if outside the video duration.
     pub fn frame(&self, index: i64, fps: f32) -> Option<Arc<Pixmap>> {

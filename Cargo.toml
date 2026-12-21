@@ -1,6 +1,6 @@
 [package]
 name = "rustmotion"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Make videos programmatically with Rust — inspired by Remotion"
 license = "MIT"
@@ -8,6 +8,7 @@ repository = "https://github.com/krisnastwn/rustmotion"
 readme = "README.md"
 keywords = ["video", "animation", "remotion", "ffmpeg"]
 categories = ["multimedia::video", "graphics"]
+exclude = ["/out", "/template", "/.github", "/examples/web-player/target", "/examples/web-player/demo.wasm"]
 
 [dependencies]
 tiny-skia = "0.11"
@@ -15,6 +16,8 @@ rayon = "1"
 rustybuzz = "0.20.1"
 unicode-bidi = "0.3.18"
 serde_json = "1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
 [profile.dev]
 opt-level = 2

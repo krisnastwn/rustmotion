@@ -132,6 +132,51 @@ pub struct TextNode {
     pub max_chars: Option<usize>,
     /// Maximum width; text wraps automatically (word wrap).
     pub max_width: Option<f32>,
+    /// Outline drawn behind the fill (paint, width) — like `-webkit-text-stroke` with
+    /// `paint-order: stroke`, so the full fill stays visible.
+    pub stroke: Option<(Paint, f32)>,
+}
+
+/// A piece of [`rich_text`] with its own style; unset fields use the node's defaults.
+#[derive(Clone, Default)]
+pub struct Span {
+    pub text: String,
+    pub font: Option<Font>,
+    pub size: Option<f32>,
+    pub paint: Option<Paint>,
+    pub stroke: Option<(Paint, f32)>,
+}
+
+/// A styled piece of text for [`rich_text`].
+pub fn span(text: impl Into<String>) -> Span {
+    Span { text: text.into(), ..Default::default() }
+}
+
+impl Span {
+    pub fn font(mut self, f: &Font) -> Span {
+        self.font = Some(f.clone());
+        self
+    }
+    pub fn size(mut self, s: f32) -> Span {
+        self.size = Some(s);
+        self
+    }
+    pub fn fill(mut self, p: impl Into<Paint>) -> Span {
+        self.paint = Some(p.into());
+        self
+    }
+    pub fn stroke(mut self, p: impl Into<Paint>, width: f32) -> Span {
+        self.stroke = Some((p.into(), width));
+        self
+    }
+}
+
+/// Text made of differently styled spans, laid out (and wrapped) as one paragraph.
+#[derive(Clone)]
+pub struct RichTextNode {
+    pub spans: Vec<Span>,
+    /// Defaults for spans that don't set their own.
+    pub base: TextNode,
 }
 
 #[derive(Clone)]
@@ -146,6 +191,10 @@ pub struct VideoNode {
     pub playback_rate: f32,
     /// Loop the video when it ends.
     pub looped: bool,
+    /// Volume of the video's own soundtrack (added to the render automatically).
+    pub volume: f32,
+    /// Leave the video's soundtrack out.
+    pub muted: bool,
 }
 
 #[derive(Clone, Default)]
@@ -155,7 +204,11 @@ pub enum Node {
     Group { children: Vec<Node>, transform: Transform, opacity: f32 },
     Shape { shape: Shape, fill: Option<Paint>, stroke: Option<(Paint, f32)> },
     Text(TextNode),
+    /// Several styled spans in one paragraph (see [`rich_text`]).
+    RichText(RichTextNode),
     Image { pixmap: Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32 },
+    /// SVG drawn as vectors into a box (see [`crate::images::svg`]).
+    Svg { svg: crate::images::Svg, x: f32, y: f32, w: f32, h: f32 },
     /// Video frame that follows `ctx.frame` (like `<OffthreadVideo>`).
     Video(VideoNode),
     /// A subtree rendered to a separate layer and then given an effect (blur, shadow).
@@ -167,6 +220,9 @@ pub enum Node {
     /// Render `component` only in the range `[from, from + duration)`;
     /// frames inside start at 0 (like `<Sequence>` in Remotion).
     Sequence { from: i64, duration: Option<i64>, component: Component, name: Option<Arc<str>> },
+    /// Render `component` several times across the shutter interval and average the
+    /// result (like `<CameraMotionBlur>`).
+    MotionBlur { component: Component, samples: u32, shutter: f32 },
 }
 
 // ----------------------------------------------------------------------------
@@ -223,7 +279,23 @@ pub fn text(s: impl Into<String>, font: &Font) -> Node {
         letter_spacing: 0.0,
         max_chars: None,
         max_width: None,
+        stroke: None,
     })
+}
+
+/// Mixed styles in one paragraph (bold words, colours, sizes, fonts), like nested `<span>`s.
+/// Modifiers such as `.at()`, `.size()`, `.fill()`, `.align()`, `.wrap()` set the defaults.
+///
+/// ```
+/// use rustmotion::prelude::*;
+/// # let regular = Font::system_sans(false).unwrap();
+/// # let bold = Font::system_sans(true).unwrap();
+/// let n = rich_text([span("Made with "), span("Rust").font(&bold).fill(Color::hex("#f74c00"))], &regular)
+///     .size(64.0).at(640.0, 300.0).align(Align::Center);
+/// ```
+pub fn rich_text(spans: impl IntoIterator<Item = Span>, font: &Font) -> Node {
+    let Node::Text(base) = text("", font) else { unreachable!() };
+    Node::RichText(RichTextNode { spans: spans.into_iter().collect(), base })
 }
 
 pub fn image(pixmap: &Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) -> Node {
@@ -233,7 +305,7 @@ pub fn image(pixmap: &Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) -> Node {
 /// Video layer at (x, y) with size (w, h). The frame follows `ctx.frame`
 /// of the nearest `Sequence`, so place it inside `sequence(...)` to delay its start.
 pub fn video(v: &Video, x: f32, y: f32, w: f32, h: f32) -> Node {
-    Node::Video(VideoNode { video: v.clone(), x, y, w, h, start_from: 0, playback_rate: 1.0, looped: false })
+    Node::Video(VideoNode { video: v.clone(), x, y, w, h, start_from: 0, playback_rate: 1.0, looped: false, volume: 1.0, muted: false })
 }
 
 /// Load a PNG from disk for use with [`image`].
@@ -259,6 +331,18 @@ pub fn sequence(from: i64, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync
 /// Sequence with no end.
 pub fn sequence_from(from: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
     Node::Sequence { from, duration: None, component: Arc::new(f), name: None }
+}
+
+/// Camera motion blur (like `<CameraMotionBlur>`): `f` is rendered `samples` times between
+/// `shutter_angle / 360` frames ago and now, and the results are averaged.
+/// 180° is the film standard. Animate with `ctx.f()` / `ctx.time()` (they include the sub-frame).
+///
+/// ```
+/// use rustmotion::prelude::*;
+/// let n = motion_blur(10, 180.0, |ctx| circle(ctx.f() * 40.0, 360.0, 50.0));
+/// ```
+pub fn motion_blur(samples: u32, shutter_angle: f32, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
+    Node::MotionBlur { component: Arc::new(f), samples: samples.clamp(1, 64), shutter: (shutter_angle / 360.0).clamp(0.0, 2.0) }
 }
 
 /// `<Loop durationInFrames times>`: repeat `f` every `duration` frames
@@ -362,6 +446,7 @@ impl Node {
         match &mut self {
             Node::Shape { fill, .. } => *fill = Some(paint.into()),
             Node::Text(t) => t.paint = paint.into(),
+            Node::RichText(r) => r.base.paint = paint.into(),
             _ => {}
         }
         self
@@ -374,9 +459,13 @@ impl Node {
         self
     }
 
+    /// Outline of a shape — or of text (drawn behind the fill, like TikTok-style captions).
     pub fn stroke(mut self, paint: impl Into<Paint>, width: f32) -> Node {
-        if let Node::Shape { stroke, .. } = &mut self {
-            *stroke = Some((paint.into(), width));
+        match &mut self {
+            Node::Shape { stroke, .. } => *stroke = Some((paint.into(), width)),
+            Node::Text(t) => t.stroke = Some((paint.into(), width)),
+            Node::RichText(r) => r.base.stroke = Some((paint.into(), width)),
+            _ => {}
         }
         self
     }
@@ -417,39 +506,69 @@ impl Node {
 
     // --- text ---
     pub fn at(mut self, x: f32, y: f32) -> Node {
-        if let Node::Text(t) = &mut self {
+        let t = match &mut self {
+            Node::Text(t) => Some(t),
+            Node::RichText(r) => Some(&mut r.base),
+            _ => None,
+        };
+        if let Some(t) = t {
             t.x = x;
             t.y = y;
         }
         self
     }
     pub fn size(mut self, s: f32) -> Node {
-        if let Node::Text(t) = &mut self {
+        let t = match &mut self {
+            Node::Text(t) => Some(t),
+            Node::RichText(r) => Some(&mut r.base),
+            _ => None,
+        };
+        if let Some(t) = t {
             t.size = s;
         }
         self
     }
     pub fn align(mut self, a: Align) -> Node {
-        if let Node::Text(t) = &mut self {
+        let t = match &mut self {
+            Node::Text(t) => Some(t),
+            Node::RichText(r) => Some(&mut r.base),
+            _ => None,
+        };
+        if let Some(t) = t {
             t.align = a;
         }
         self
     }
     pub fn line_height(mut self, lh: f32) -> Node {
-        if let Node::Text(t) = &mut self {
+        let t = match &mut self {
+            Node::Text(t) => Some(t),
+            Node::RichText(r) => Some(&mut r.base),
+            _ => None,
+        };
+        if let Some(t) = t {
             t.line_height = lh;
         }
         self
     }
     pub fn letter_spacing(mut self, ls: f32) -> Node {
-        if let Node::Text(t) = &mut self {
+        let t = match &mut self {
+            Node::Text(t) => Some(t),
+            Node::RichText(r) => Some(&mut r.base),
+            _ => None,
+        };
+        if let Some(t) = t {
             t.letter_spacing = ls;
         }
         self
     }
     /// Wrap text automatically at `width`.
     pub fn wrap(mut self, width: f32) -> Node {
-        if let Node::Text(t) = &mut self {
+        let t = match &mut self {
+            Node::Text(t) => Some(t),
+            Node::RichText(r) => Some(&mut r.base),
+            _ => None,
+        };
+        if let Some(t) = t {
             t.max_width = Some(width);
         }
         self
@@ -492,6 +611,20 @@ impl Node {
     pub fn looped(mut self) -> Node {
         if let Node::Video(v) = &mut self {
             v.looped = true;
+        }
+        self
+    }
+    /// Volume of a video layer's soundtrack (1 = original).
+    pub fn volume(mut self, v: f32) -> Node {
+        if let Node::Video(n) = &mut self {
+            n.volume = v.max(0.0);
+        }
+        self
+    }
+    /// Leave a video layer's soundtrack out of the render.
+    pub fn muted(mut self) -> Node {
+        if let Node::Video(n) = &mut self {
+            n.muted = true;
         }
         self
     }

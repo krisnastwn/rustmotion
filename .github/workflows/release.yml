@@ -1,0 +1,37 @@
+name: Release
+
+# Push a tag like v0.2.0 to publish a GitHub release with notes taken from CHANGELOG.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          v="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          test "v$v" = "${GITHUB_REF_NAME}" || { echo "Cargo.toml has $v but the tag is ${GITHUB_REF_NAME}"; exit 1; }
+      - name: Build the web player demo
+        run: |
+          cd examples/web-player && ./build.sh
+          mkdir -p ../../dist && cp demo.wasm ../../dist/ && cp ../../player/rustmotion-player.js ../../dist/
+      - name: Extract release notes
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          test -s notes.md || echo "Release $v" > notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: notes.md
+          files: |
+            dist/demo.wasm
+            dist/rustmotion-player.js

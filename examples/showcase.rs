@@ -8,6 +8,11 @@
 //!   cargo run --release --example showcase -- render Features out/features.mp4
 //!   cargo run --release --example showcase -- render Package out/package.mp4
 //!   cargo run --release --example showcase -- render Overlay out/overlay.mov     # transparent ProRes 4444
+//!   cargo run --release --example showcase -- render Media out/media.mp4      # JPEG/WebP/GIF/SVG/Lottie + video soundtrack
+//!   cargo run --release --example showcase -- render Typography out/typography.mp4
+//!   cargo run --release --example showcase -- render ThreeD out/3d.mp4
+//!   cargo run --release --example showcase -- render MotionBlur out/motion-blur.mp4
+//!   cargo run --release --example showcase -- render Intro out/intro-4k.mp4 --scale 3 --crf 20 --hw
 //!   cargo run --release --example showcase -- studio
 
 use rustmotion::prelude::*;
@@ -286,6 +291,7 @@ fn scene_captions(ctx: &Ctx, clip: &Video, pages: &[CaptionPage], caps: &[Captio
                 size: 76.0,
                 highlight,
                 highlight_bg: Some(Color::hex("#0f172a").with_alpha(0.9)),
+                outline: Some((Color::BLACK, 10.0)),
                 max_width: w - 140.0,
                 upcoming_opacity: 0.55,
                 uppercase: ctx.prop_bool("uppercase"),
@@ -337,6 +343,142 @@ fn make_beat() -> String {
         assert!(ok, "ffmpeg failed to create {beat}");
     }
     beat
+}
+
+/// Images, GIF, SVG, Lottie and a clip with sound, made with ffmpeg if missing.
+fn make_media_assets() -> (String, String, String, String) {
+    let dir = "out/assets";
+    std::fs::create_dir_all(dir).expect("create assets folder");
+    let run = |args: &[&str], out: &str| {
+        if std::path::Path::new(out).exists() {
+            return;
+        }
+        let ok = std::process::Command::new("ffmpeg").args(["-y", "-v", "error"]).args(args).arg(out).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "ffmpeg failed to create {out}");
+    };
+    let (jpg, webp, gif, talk) = (format!("{dir}/photo.jpg"), format!("{dir}/photo.webp"), format!("{dir}/spin.gif"), format!("{dir}/talk.mp4"));
+    run(&["-f", "lavfi", "-i", "mandelbrot=size=640x400:end_pts=2", "-frames:v", "1", "-ss", "1"], &jpg);
+    run(&["-f", "lavfi", "-i", "testsrc2=size=640x400", "-frames:v", "1"], &webp);
+    run(&["-f", "lavfi", "-i", "testsrc=size=240x240:rate=10:duration=2"], &gif);
+    // A clip with its own soundtrack: rendered with the video layer automatically.
+    run(
+        &["-f", "lavfi", "-i", "smptebars=size=640x360:rate=30:duration=6", "-f", "lavfi", "-i", "sine=f=440:d=6,volume=0.25",
+          "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest"],
+        &talk,
+    );
+    (jpg, webp, gif, talk)
+}
+
+fn card(x: f32, y: f32, w: f32, h: f32, title: &str, font: &Font, inner: Node) -> Node {
+    group([
+        rect(x, y, w, h).radius(18.0).fill(Color::hex("#111827").with_alpha(0.85)).stroke(Color::hex("#334155"), 2.0),
+        inner.clip_rect(x + 12.0, y + 12.0, w - 24.0, h - 64.0, 10.0),
+        text(title, font).size(24.0).at(x + w / 2.0, y + h - 44.0).align(Align::Center).fill(Color::hex("#cbd5e1")),
+    ])
+}
+
+fn scene_media(ctx: &Ctx, m: &MediaKit, bold: &Font) -> Node {
+    let enter = |i: f32| spring(ctx.f() - i * 5.0, ctx.fps, SpringConfig::default());
+    let (cw, ch) = (380.0, 300.0);
+    let slot = |i: usize| (40.0 + (i % 3) as f32 * (cw + 20.0), 20.0 + (i / 3) as f32 * (ch + 20.0));
+    let mut v = vec![fill_frame(ctx, Paint::linear((0.0, 0.0), (W, H), &[(0.0, Color::hex("#020617")), (1.0, Color::hex("#1e293b"))]))];
+    let items: Vec<(&str, Node)> = vec![
+        ("JPEG", image(&m.jpg, 0.0, 0.0, cw - 24.0, ch - 64.0)),
+        ("WebP", image(&m.webp, 0.0, 0.0, cw - 24.0, ch - 64.0)),
+        ("Animated GIF", gif(&m.gif, ctx, (cw - 24.0 - 236.0) / 2.0, 0.0, 236.0, 236.0)),
+        ("SVG (vector)", svg(&m.svg, (cw - 24.0 - 236.0) / 2.0, 0.0, 236.0, 236.0).rotate_at(ctx.f() * 1.5, cw / 2.0 - 12.0, 118.0)),
+        ("Lottie", lottie(&m.lottie, ctx, (cw - 24.0 - 236.0) / 2.0, 0.0, 236.0, 236.0)),
+        ("Video + its sound", video(&m.talk, 0.0, 0.0, cw - 24.0, ch - 64.0)),
+    ];
+    for (i, (title, n)) in items.into_iter().enumerate() {
+        let (x, y) = slot(i);
+        let s = enter(i as f32);
+        v.push(card(x, y, cw, ch, title, bold, n.translate(x + 12.0, y + 12.0)).scale_at(s, x + cw / 2.0, y + ch / 2.0));
+    }
+    group(v)
+}
+
+#[derive(Clone)]
+struct MediaKit {
+    jpg: std::sync::Arc<rustmotion::tiny_skia::Pixmap>,
+    webp: std::sync::Arc<rustmotion::tiny_skia::Pixmap>,
+    gif: Gif,
+    svg: Svg,
+    lottie: Lottie,
+    talk: Video,
+}
+
+fn scene_typography(ctx: &Ctx, var: &Font, display: &Font, regular: &Font) -> Node {
+    let t = ctx.f();
+    let mut v = vec![fill_frame(ctx, Color::hex("#0b1020"))];
+    // Variable font: the weight is animated smoothly.
+    let w = interpolate_with(t, &[0.0, 60.0, 120.0], &[100.0, 900.0, 100.0], InterpolateOptions { easing: Easing::EaseInOut, ..InterpolateOptions::clamp() });
+    v.push(text("Variable", &var.weight(w)).size(150.0).align(Align::Center).at(W / 2.0, 40.0));
+    v.push(text(format!("wght {w:.0}"), regular).size(26.0).align(Align::Center).at(W / 2.0, 230.0).fill(Color::hex("#94a3b8")));
+    // Outline (stroke behind the fill).
+    let pop = spring(t - 20.0, ctx.fps, SpringConfig::default());
+    v.push(
+        text("OUTLINE", display)
+            .size(110.0)
+            .align(Align::Center)
+            .at(W / 2.0, 290.0)
+            .fill(Color::hex("#facc15"))
+            .stroke(Color::BLACK, 16.0)
+            .scale_at(pop, W / 2.0, 350.0),
+    );
+    // Rich text: one paragraph with several styles, wrapped.
+    let rt = rich_text(
+        [
+            span("Mixed styles in one paragraph: "),
+            span("bold ").font(display).fill(Color::hex("#f97316")),
+            span("big ").size(64.0).fill(Color::hex("#38bdf8")),
+            span("outlined ").fill(Color::WHITE).stroke(Color::hex("#be123c"), 6.0).font(display),
+            span("and wrapped to the width of the box, with emoji 🎬✨"),
+        ],
+        regular,
+    )
+    .size(40.0)
+    .fill(Color::hex("#e2e8f0"))
+    .align(Align::Center)
+    .at(W / 2.0, 470.0)
+    .wrap(1000.0);
+    v.push(rt.opacity(interpolate_clamped(t, &[40.0, 55.0], &[0.0, 1.0])));
+    group(v)
+}
+
+fn scene_3d(ctx: &Ctx, gem: &Mesh, bold: &Font) -> Node {
+    let t = ctx.f();
+    let orbit = t * 0.8;
+    let cam = vec3(orbit.to_radians().sin() * 7.0, 2.5, orbit.to_radians().cos() * 7.0);
+    let scene = Scene3d::new()
+        .camera(cam, vec3(0.0, 0.3, 0.0), 45.0)
+        .light(vec3(-0.4, 1.0, 0.6), 0.25)
+        .add(Object3d::new(Mesh::plane(9.0), Color::hex("#1e293b")).at(0.0, -1.0, 0.0).double_sided())
+        .add(Object3d::new(Mesh::cube(1.2), Color::hex("#f97316")).at(-2.2, -0.35, 0.0).rotate(0.0, t * 2.0, 0.0))
+        .add(Object3d::new(Mesh::sphere(0.8, 32, 16), Color::hex("#38bdf8")).at(0.0, -0.2 + (t / 10.0).sin().abs() * 0.8, 0.0))
+        .add(Object3d::new(Mesh::torus(0.7, 0.25, 36, 14), Color::hex("#a78bfa")).at(2.2, 0.0, 0.0).rotate(t * 3.0, 0.0, 30.0))
+        .add(Object3d::new(gem.clone(), Color::hex("#22c55e")).at(0.0, 1.8, -1.5).rotate(0.0, t * 1.5, 0.0).scaled(1.4).double_sided());
+    group([
+        fill_frame(ctx, Paint::linear((0.0, 0.0), (0.0, H), &[(0.0, Color::hex("#0f172a")), (1.0, Color::hex("#020617"))])),
+        scene.render(0.0, 0.0, W, H),
+        text("Real 3D: meshes, OBJ, camera, lighting", bold).size(34.0).at(40.0, 30.0).fill(Color::WHITE),
+    ])
+}
+
+fn scene_motion_blur(ctx: &Ctx, bold: &Font) -> Node {
+    // Same animation twice: without and with motion blur. Animate with ctx.f() (sub-frame aware).
+    let ball = |c: &Ctx, y: f32, col: &str| {
+        let x = interpolate_with(c.f() % 45.0, &[0.0, 45.0], &[120.0, W - 120.0], InterpolateOptions { easing: Easing::EaseInOut, ..InterpolateOptions::clamp() });
+        let r = (c.f() * 12.0) % 360.0;
+        group([circle(x, y, 46.0).fill(Color::hex(col)), rect(x - 8.0, y - 60.0, 16.0, 120.0).radius(8.0).fill(Color::WHITE).rotate_at(r, x, y)])
+    };
+    group([
+        fill_frame(ctx, Color::hex("#111827")),
+        text("No motion blur", bold).size(30.0).at(60.0, 120.0).fill(Color::hex("#94a3b8")),
+        ball(ctx, 240.0, "#f97316"),
+        text("motion_blur(12 samples, 180°)", bold).size(30.0).at(60.0, 420.0).fill(Color::hex("#94a3b8")),
+        motion_blur(12, 180.0, move |c| ball(c, 540.0, "#38bdf8")),
+    ])
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +551,8 @@ fn p_noise(ctx: &Ctx, bold: &Font, regular: &Font) -> Node {
 fn p_media(ctx: &Ctx, clip: &Video, bold: &Font, regular: &Font) -> Node {
     let f = ctx.f();
     let (tw, th) = (340.0, 191.25);
-    let filters: [(&str, fn(Node, f32) -> Node); 3] = [
+    type Filter = fn(Node, f32) -> Node;
+    let filters: [(&str, Filter); 3] = [
         ("grayscale(1)", |n, _| n.grayscale(1.0)),
         ("sepia + contrast", |n, _| n.sepia(1.0).contrast(1.3)),
         ("hue-rotate(t)", |n, f| n.hue_rotate(f * 6.0).saturate(1.4)),
@@ -623,7 +766,30 @@ fn main() {
     // Captions per sentence → pages of at most 3 words (for per-word data, e.g. Whisper, use tiktok_pages).
     let pages = rustmotion::captions::caption_pages(&caps, 3);
     let caps_end = caps.last().map(|c| c.end_ms).unwrap_or(0.0);
+    let (jpg, webp, gif_path, talk) = make_media_assets();
+    let kit = MediaKit {
+        jpg: load_image(&jpg).expect("jpeg"),
+        webp: load_image(&webp).expect("webp"),
+        gif: Gif::load(&gif_path).expect("gif"),
+        svg: Svg::load("examples/assets/logo.svg").expect("svg"),
+        lottie: Lottie::load("examples/assets/loader.json").expect("lottie"),
+        talk: Video::open(&talk).expect("talk.mp4"),
+    };
+    let b9 = bold.clone();
+    // Google Fonts are downloaded once and cached; fall back to the system font offline.
+    let var = Font::google_variable("Inter", false).unwrap_or_else(|e| {
+        eprintln!("  (Google Fonts unavailable: {e}; using the system font)");
+        regular.clone()
+    });
+    let display = Font::google("Poppins", 800).map(|f| f.fallback(&bold)).unwrap_or_else(|_| bold.clone());
+    let r10 = regular.clone();
+    let gem = Mesh::load_obj("examples/assets/gem.obj").expect("gem.obj").normalized(1.2);
+    let (b11, b12) = (bold.clone(), bold.clone());
     Project::new()
+        .add(Composition::new("Media", W as u32, H as u32, 30.0, 180, move |ctx| scene_media(ctx, &kit, &b9)))
+        .add(Composition::new("Typography", W as u32, H as u32, 30.0, 120, move |ctx| scene_typography(ctx, &var, &display, &r10)))
+        .add(Composition::new("ThreeD", W as u32, H as u32, 30.0, 180, move |ctx| scene_3d(ctx, &gem, &b11)))
+        .add(Composition::new("MotionBlur", W as u32, H as u32, 30.0, 90, move |ctx| scene_motion_blur(ctx, &b12)))
         .add(
             Composition::new("Intro", W as u32, H as u32, 30.0, total, move |ctx| group([bg(ctx), series.clone()]))
                 .audio(Audio::new(&music).volume(0.6).fade_in(1.0).fade_out(1.5).looped())

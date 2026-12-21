@@ -4,14 +4,16 @@ Make videos **programmatically with Rust**, inspired by [Remotion](https://remot
 Every frame is a pure function `Fn(&Ctx) -> Node`: read the frame number, return a scene.
 Frames are rendered in parallel (rayon + tiny-skia) and then encoded by **ffmpeg**.
 
-> **Status:** early (v0.1), not published on crates.io yet. The API may change.
+> **Status:** early (v0.2), not published on crates.io yet. The API may change.
 > rustmotion is an independent project and is not affiliated with or endorsed by Remotion;
 > the table below only maps Remotion concepts to their rustmotion equivalents.
 
 ```toml
 [dependencies]
-rustmotion = { git = "https://github.com/krisnastwn/rustmotion" }
+rustmotion = { git = "https://github.com/krisnastwn/rustmotion", tag = "v0.2.0" }
 ```
+
+Or start from the ready-made project in [`template/`](template) (copy the folder, then `cargo run --release -- studio`).
 
 | Remotion (React)                       | rustmotion (Rust)                                   |
 |----------------------------------------|-----------------------------------------------------|
@@ -28,6 +30,12 @@ rustmotion = { git = "https://github.com/krisnastwn/rustmotion" }
 | `@remotion/shapes`                     | `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse` (+ `.radius(r)` for rounded corners) |
 | `@remotion/paths`                      | `svg_path("M0 0 L…")`, `.evolve(t)`, `.trim(a, b)`, `PathMeasure` (`length`, `point_at`), `interpolate_path(a, b, t)` |
 | `@remotion/captions`, SRT              | `captions::load("a.srt")` (SRT/VTT/JSON), `caption_pages`, `tiktok_pages`, `captions_at(..)`, `subtitle_at(..)` |
+| `<Img>` (JPEG/WebP/SVG), `<Gif>`, `@remotion/lottie` | `load_image("a.jpg")` (PNG/JPEG/WebP/GIF/SVG), `svg(&Svg::load("a.svg")?, x, y, w, h)`, `gif(&Gif::load("a.gif")?, ctx, x, y, w, h)`, `lottie(&Lottie::load("a.json")?, ctx, x, y, w, h)` |
+| `@remotion/motion-blur`                | `motion_blur(samples, shutter_angle, \|ctx\| …)` or `Composition::motion_blur(..)` |
+| `@remotion/google-fonts`, variable fonts | `Font::google("Poppins", 700)`, `Font::google_variable("Inter", false)`, `font.weight(650.0)`, `font.variation("wdth", 90.0)` |
+| `@remotion/three`                      | `Scene3d::new().camera(..).add(Object3d::new(Mesh::torus(..), color))` → `.render(x, y, w, h)`; `Mesh::load_obj("a.obj")` |
+| `@remotion/player`                     | `export_player!(composition)` → WebAssembly + `player/rustmotion-player.js` (see [`examples/web-player`](examples/web-player)) |
+| Remotion Lambda (distributed render)   | `render --shard 2/8` on each machine, then `merge` |
 | `npx remotion render` / `still`        | `cargo run -- render <id>` / `still <id> --frame N` |
 | Remotion Studio                        | `cargo run -- studio` → http://localhost:3000       |
 | `<Audio>`                              | `.audio(Audio::new("a.mp3").from(30).volume(0.8).fade_out(1.0))` |
@@ -104,6 +112,35 @@ fn main() {
 }
 ```
 
+## Render options
+
+```sh
+cargo run --release -- render Intro out/intro.mp4 --crf 20          # quality (lower = better)
+cargo run --release -- render Intro out/intro.mp4 --bitrate 8M      # fixed bitrate instead of CRF
+cargo run --release -- render Intro out/intro-4k.mp4 --scale 3      # 3× the resolution (vectors stay sharp)
+cargo run --release -- render Intro out/draft.mp4 --scale 0.5 --every-nth-frame 2   # fast draft
+cargo run --release -- render Intro out/silent.mp4 --muted          # no audio
+cargo run --release -- render Intro out/fast.mp4 --hw               # hardware encoder (NVENC / QuickSync / VideoToolbox) if one works, else software
+cargo run --release -- render Intro out/x.mp4 --encoder h264_nvenc  # choose any ffmpeg encoder
+```
+
+In code: `RenderOptions { crf: Some(20), scale: 2.0, muted: true, hardware: true, ..RenderOptions::new("out.mp4") }`.
+
+### Distributed rendering
+
+Split one video over several machines — each renders a slice, then `merge` joins them without
+re-encoding and adds the audio once:
+
+```sh
+# machine 1..4 (same binary, same props):
+cargo run --release -- render Intro part-1.mp4 --shard 1/4
+cargo run --release -- render Intro part-2.mp4 --shard 2/4   # …etc.
+# anywhere, with the parts copied together:
+cargo run --release -- merge Intro out/intro.mp4 part-1.mp4 part-2.mp4 part-3.mp4 part-4.mp4
+```
+
+All parts must use the same codec and settings (the `--crf`, `--scale`, … you pass must match).
+
 ## Studio
 `<bin> studio [--port 3000]` opens an interactive preview in the browser:
 - composition list, real-time play/pause with frame prefetching, timeline scrubbing, loop, frame stepping
@@ -127,6 +164,13 @@ Options: `--no-watch` (disable), `--build "cargo build --release --bin app"` (cu
 
 The HTTP server uses only `std::net`, with no extra dependencies.
 
+### Studio extras
+
+- **Save as default** writes the current props to `rustmotion.props.json`; `Project::run()` (CLI and Studio) uses them as defaults from then on. **Reset** removes them.
+- Renders go into a **queue** (one at a time) with progress and Cancel.
+- **▦** shows a checkerboard behind transparent compositions (key `T`).
+- **Zoom** the timeline with the slider, `+`/`-`, or Ctrl + scroll.
+
 ## Audio
 ```rust
 Composition::new(...)
@@ -141,6 +185,10 @@ The volume curve is linearly interpolated 100×/second (via ffmpeg's `asendcmd`)
 the length of the original file (read with ffprobe).
 All tracks are mixed by ffmpeg (`amix`) and muxed as AAC (mp4) or Opus (webm).
 Partial renders (`--frames A-B`) shift the audio so it stays in sync. GIFs have no audio.
+
+Audio clips also support `.playback_rate(1.5)` (speed, pitch preserved) and `.pitch(semitones)`.
+The soundtrack of a `video(..)` layer is added to the render automatically (with its start, trim and
+playback rate); use `.volume(0.5)` or `.muted()` on the layer to change that.
 
 ## Video as a layer
 ```rust
@@ -165,6 +213,24 @@ Shaping uses **rustybuzz** (a HarfBuzz port): kerning, ligatures, joined Arabic 
 bidi ordering (mixed RTL/LTR) via **unicode-bidi**. Fonts have a fallback chain:
 `Font::load("a.ttf")?.fallback(&Font::load("noto-arabic.ttf")?)`. `Font::system_sans` automatically
 adds a wide-coverage fallback (DejaVu/Noto) when available.
+
+### Outline, mixed styles, variable fonts, Google Fonts
+
+```rust
+// Outline behind the fill (TikTok look)
+text("HELLO", &font).size(120.0).fill(Color::WHITE).stroke(Color::BLACK, 14.0)
+
+// Several styles in one wrapped paragraph
+rich_text([span("Made with "), span("Rust").font(&bold).fill(Color::hex("#f74c00")).size(64.0)], &regular)
+    .size(40.0).align(Align::Center).at(640.0, 300.0).wrap(900.0)
+
+// Variable fonts and Google Fonts (downloaded once, cached on disk)
+let inter = Font::google_variable("Inter", false)?;
+text("Weight", &inter.weight(650.0))
+let poppins = Font::google("Poppins", 800)?;
+```
+
+`CaptionStyle { outline: Some((Color::BLACK, 10.0)), .. }` adds the outline to captions.
 
 ### Colour emoji
 Colour emoji are drawn directly from the system emoji font (Noto Color Emoji / Apple Color Emoji
@@ -232,12 +298,68 @@ let s = TransitionSeries::new()
 let total = s.total();  // 80 + 80 + 60 − 20 − 15 (transitions overlap, like Remotion)
 ```
 
+## Images, GIF, SVG, Lottie
+
+```rust
+image(&load_image("photo.jpg")?, x, y, w, h)                  // PNG, JPEG, WebP, GIF (first frame), SVG
+svg(&Svg::load("logo.svg")?, x, y, w, h)                      // vector: sharp at any scale
+gif(&Gif::load("spin.gif")?, ctx, x, y, w, h)                 // animated, follows ctx.time()
+lottie(&Lottie::load("loader.json")?, ctx, x, y, w, h)        // Lottie / Bodymovin
+```
+
+The Lottie player covers shape layers (rect/ellipse/path, fill/stroke, trim paths, group transforms),
+solids, null layers and parenting, precompositions, bezier easing and hold keyframes.
+Not supported: text/image layers, masks and mattes, gradients (drawn with their first colour),
+expressions, effects.
+
+## Motion blur
+
+```rust
+motion_blur(12, 180.0, |ctx| my_scene(ctx))   // 12 samples, 180° shutter
+```
+
+Animate with `ctx.f()` / `ctx.time()` (they include the sub-frame offset) so the in-between samples move.
+`Composition::motion_blur(samples, angle)` applies it to the whole composition.
+
 ## 3D
 `.rotate_3d(rx, ry, cx, cy)`, `.rotate_x_3d(..)`, `.rotate_y_3d(..)` rotate a node with real
 perspective (like CSS `perspective(1000px) rotateX() rotateY()`); `.transform_3d(Rotate3d { .. })`
 lets you set the perspective distance and Z shift. The node is rendered flat into a layer and then mapped onto the
 projected quad (homography + bilinear sampling), so text, video, and effects tilt correctly too.
 The `flip` and `cube(direction)` transitions use this engine.
+
+### Real 3D scenes
+
+```rust
+let scene = Scene3d::new()
+    .camera(vec3(0.0, 2.0, 6.0), Vec3::default(), 45.0)
+    .light(vec3(-0.4, 1.0, 0.6), 0.25)
+    .add(Object3d::new(Mesh::torus(1.0, 0.3, 40, 16), Color::hex("#f97316")).rotate(t * 2.0, t * 3.0, 0.0))
+    .add(Object3d::new(Mesh::load_obj("model.obj")?.normalized(1.5), Color::hex("#22c55e")).at(2.0, 0.0, 0.0));
+scene.render(0.0, 0.0, 1280.0, 720.0)   // → a Node
+```
+
+A small software renderer: meshes (`cube`, `sphere`, `torus`, `plane`, OBJ files), perspective camera,
+diffuse + ambient light, depth-sorted triangles. No textures, shadows or intersecting geometry.
+
+## Web player
+
+Compile a composition to WebAssembly and play it in a `<canvas>` — no server-side rendering:
+
+```rust
+// a cdylib crate; build with `cargo build --release --target wasm32-unknown-unknown`
+fn composition() -> Composition { Composition::new("Hello", 1280, 720, 30.0, 90, |ctx| fill_frame(ctx, Color::hex("#0f172a"))) }
+rustmotion::export_player!(composition);
+```
+
+```js
+import { RustmotionPlayer } from './rustmotion-player.js';
+const player = await RustmotionPlayer.create({ wasm: 'hello.wasm', canvas, controls, fonts: ['Inter.ttf'], autoplay: true });
+player.seek(30); player.setProp('title', 'Hi');
+```
+
+Browsers have no system fonts, so pass font files (`fonts: [...]`). A full demo with controls and
+editable props is in [`examples/web-player`](examples/web-player) (`./build.sh`, then serve the folder).
 
 ## Randomness & noise
 `random(seed)` is deterministic (same result on every frame, thread, and machine). A seed can be a string, a number,
@@ -280,6 +402,11 @@ src/random.rs   random(seed), noise2d/noise3d
 src/audio_viz.rs audio decoding, FFT spectrum, waveform, RMS
 src/video.rs    streaming video decoder (ffmpeg) + cache
 src/audio.rs    audio tracks → ffmpeg filter_complex
+src/images.rs   JPEG/WebP/GIF/SVG loading, animated GIF
+src/lottie.rs   Lottie (Bodymovin) player
+src/three.rs    meshes, OBJ, camera, lighting (software 3D)
+src/google_fonts.rs  Google Fonts download + cache
+src/player.rs   WebAssembly player export (+ player/rustmotion-player.js)
 src/studio.rs   preview server + src/studio.html (UI)
 src/project.rs  Composition, typed props, calculate_metadata, parallel render → ffmpeg, CLI
 ```
@@ -289,6 +416,9 @@ src/project.rs  Composition, typed props, calculate_metadata, parallel render �
   can't be overwritten, so use `--build` with a different `--target-dir` if needed.
 - Full-canvas blur with a large sigma is still the most expensive; limit it to small elements where possible.
 - Gradients in COLRv1 emoji are approximated by their average colour; bitmap emoji (Noto/Apple) render exactly.
+- Hardware encoders (`--hw`) need an ffmpeg build with them and a matching GPU; otherwise rustmotion falls back to software.
+- Google Fonts need `curl` and internet access the first time; later runs use the cache (`RUSTMOTION_CACHE` overrides its folder).
+- Lottie and 3D cover the common subset (see their sections) — not a full After Effects / game engine.
 - `calculate_metadata` is called by Studio every time props change — keep it fast (cache if needed).
 
 ## License

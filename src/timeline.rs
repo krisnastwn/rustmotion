@@ -33,6 +33,7 @@ fn walk(node: &Node, ctx: &Ctx, offset: i64, end: i64, depth: usize, out: &mut V
     match node {
         Node::Group { children, .. } => children.iter().for_each(|c| walk(c, ctx, offset, end, depth, out)),
         Node::Effect { child, .. } => walk(child, ctx, offset, end, depth, out),
+        Node::MotionBlur { component, .. } => walk(&component(ctx), ctx, offset, end, depth, out),
         Node::Mask { child, mask, .. } => {
             walk(child, ctx, offset, end, depth, out);
             walk(mask, ctx, offset, end, depth, out);
@@ -55,6 +56,89 @@ fn walk(node: &Node, ctx: &Ctx, offset: i64, end: i64, depth: usize, out: &mut V
     }
 }
 
+/// Where a video layer was seen, for its soundtrack.
+#[derive(Clone, Debug)]
+struct VideoSeen {
+    path: String,
+    /// Absolute frame of the layer's frame 0 (its nearest `Sequence` start).
+    origin: i64,
+    start_from: i64,
+    rate: f32,
+    looped: bool,
+    volume: f32,
+    first: i64,
+    last: i64,
+}
+
+fn walk_videos(node: &Node, ctx: &Ctx, out: &mut Vec<VideoSeen>) {
+    match node {
+        Node::Group { children, .. } => children.iter().for_each(|c| walk_videos(c, ctx, out)),
+        Node::Effect { child, .. } => walk_videos(child, ctx, out),
+        Node::Mask { child, .. } => walk_videos(child, ctx, out),
+        Node::MotionBlur { component, .. } => walk_videos(&component(ctx), ctx, out),
+        Node::Sequence { from, duration, component, .. } => {
+            if let Some(c) = sequence_ctx(ctx, *from, *duration) {
+                walk_videos(&component(&c), &c, out);
+            }
+        }
+        Node::Video(v) if !v.muted && v.volume > 0.0 => {
+            let g = ctx.global_frame;
+            out.push(VideoSeen {
+                path: v.video.path().to_string(),
+                origin: g - ctx.frame,
+                start_from: v.start_from,
+                rate: v.playback_rate,
+                looped: v.looped,
+                volume: v.volume,
+                first: g,
+                last: g,
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The soundtracks of the video layers in `c`, as audio tracks placed where the layers play
+/// (start, trim, playback rate, volume). Layers inside `loop_sequence`/`freeze` are skipped.
+pub fn video_audio(c: &Composition, props: &Arc<HashMap<String, String>>) -> Vec<crate::audio::Audio> {
+    let step = (c.duration / MAX_SAMPLES).max(1);
+    let frames: Vec<i64> = (0..c.duration).step_by(step as usize).collect();
+    let seen: Vec<VideoSeen> = frames
+        .par_iter()
+        .flat_map_iter(|&f| {
+            let ctx = Ctx { frame: f, global_frame: f, sub: 0.0, fps: c.fps, width: c.width, height: c.height, duration: c.duration, props: props.clone() };
+            let mut out = Vec::new();
+            walk_videos(&(c.component)(&ctx), &ctx, &mut out);
+            out
+        })
+        .collect();
+    let mut merged: Vec<VideoSeen> = Vec::new();
+    for s in seen {
+        match merged.iter_mut().find(|m| m.path == s.path && m.origin == s.origin && m.start_from == s.start_from && m.rate == s.rate && m.looped == s.looped) {
+            Some(m) => {
+                m.first = m.first.min(s.first);
+                m.last = m.last.max(s.last);
+                m.volume = m.volume.max(s.volume);
+            }
+            None => merged.push(s),
+        }
+    }
+    merged.sort_by_key(|m| m.first);
+    merged
+        .into_iter()
+        .filter(|m| crate::audio::has_audio_stream(&m.path))
+        .map(|m| {
+            let last = (m.last + step - 1).min(c.duration - 1);
+            let trim = (m.start_from as f32 + (m.first - m.origin) as f32 * m.rate) / c.fps;
+            let mut a = crate::audio::Audio::new(m.path).from(m.first).duration(last - m.first + 1).trim_start(trim).volume(m.volume).playback_rate(m.rate);
+            if m.looped {
+                a = a.looped();
+            }
+            a
+        })
+        .collect()
+}
+
 /// All sequences in composition `c` (already passed through [`Composition::resolve`]).
 pub fn collect(c: &Composition, props: &Arc<HashMap<String, String>>) -> Vec<SequenceInfo> {
     let step = (c.duration / MAX_SAMPLES).max(1);
@@ -62,7 +146,7 @@ pub fn collect(c: &Composition, props: &Arc<HashMap<String, String>>) -> Vec<Seq
     let mut all: Vec<SequenceInfo> = frames
         .par_iter()
         .flat_map_iter(|&f| {
-            let ctx = Ctx { frame: f, global_frame: f, fps: c.fps, width: c.width, height: c.height, duration: c.duration, props: props.clone() };
+            let ctx = Ctx { frame: f, global_frame: f, sub: 0.0, fps: c.fps, width: c.width, height: c.height, duration: c.duration, props: props.clone() };
             let node = (c.component)(&ctx);
             let mut out = Vec::new();
             walk(&node, &ctx, 0, c.duration, 0, &mut out);

@@ -23,6 +23,10 @@ pub struct Audio {
     pub looped: bool,
     /// Per-frame volume curve (multiplied with `volume` and the fades).
     pub volume_fn: Option<VolumeFn>,
+    /// Playback speed (2 = twice as fast); pitch is kept.
+    pub playback_rate: f32,
+    /// Pitch shift in semitones (+12 = an octave up); speed is kept.
+    pub pitch: f32,
 }
 
 impl std::fmt::Debug for Audio {
@@ -37,6 +41,8 @@ impl std::fmt::Debug for Audio {
             .field("fade_out", &self.fade_out)
             .field("looped", &self.looped)
             .field("volume_fn", &self.volume_fn.is_some())
+            .field("playback_rate", &self.playback_rate)
+            .field("pitch", &self.pitch)
             .finish()
     }
 }
@@ -53,7 +59,21 @@ impl Audio {
             fade_out: 0.0,
             looped: false,
             volume_fn: None,
+            playback_rate: 1.0,
+            pitch: 0.0,
         }
+    }
+
+    /// Playback speed (like `playbackRate`): 2 = twice as fast, 0.5 = half. Pitch is preserved.
+    pub fn playback_rate(mut self, r: f32) -> Self {
+        self.playback_rate = r.clamp(0.0625, 16.0);
+        self
+    }
+
+    /// Shift the pitch by `semitones` without changing the speed.
+    pub fn pitch(mut self, semitones: f32) -> Self {
+        self.pitch = semitones.clamp(-24.0, 24.0);
+        self
     }
 
     /// Volume that changes per frame (like `volume={(f) => ...}` in Remotion).
@@ -81,7 +101,7 @@ impl Audio {
             return end;
         }
         match probe_duration(&self.path) {
-            Some(d) => end.min(self.from + ((d - self.trim_start).max(0.0) * fps).ceil() as i64),
+            Some(d) => end.min(self.from + ((d - self.trim_start).max(0.0) / self.playback_rate * fps).ceil() as i64),
             None => end,
         }
     }
@@ -137,6 +157,40 @@ pub fn probe_duration(path: &str) -> Option<f32> {
     v
 }
 
+/// Whether a media file has an audio stream (via ffprobe; cached).
+pub fn has_audio_stream(path: &str) -> bool {
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().ok().and_then(|c| c.get(path).copied()) {
+        return v;
+    }
+    let v = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a", "-show_entries", "stream=index", "-of", "csv=p=0", path])
+        .output()
+        .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    if let Ok(mut c) = cache.lock() {
+        c.insert(path.to_string(), v);
+    }
+    v
+}
+
+/// `atempo` only accepts 0.5..=100 per instance: chain several for larger changes.
+fn atempo_chain(mut r: f32) -> String {
+    let mut parts = Vec::new();
+    while r < 0.5 {
+        parts.push("atempo=0.5".to_string());
+        r /= 0.5;
+    }
+    while r > 100.0 {
+        parts.push("atempo=100".to_string());
+        r /= 100.0;
+    }
+    if (r - 1.0).abs() > 1e-4 {
+        parts.push(format!("atempo={r:.6}"));
+    }
+    parts.join(",")
+}
+
 /// Rate of volume commands (per second) for the volume curve — fine enough to avoid "crackling".
 const VOLUME_RATE: f32 = 100.0;
 
@@ -180,7 +234,21 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_b
         }
         inputs.extend(["-i".into(), a.path.clone()]);
         let len = (end - a.from) as f32 / fps;
-        let mut f = format!("[{}:a]atrim=start={:.4}:duration={len:.4},asetpts=PTS-STARTPTS", n + 1, a.trim_start);
+        // Seconds of the source consumed: more than `len` when sped up.
+        let src_len = len * a.playback_rate;
+        let mut f = format!("[{}:a]atrim=start={:.4}:duration={src_len:.4},asetpts=PTS-STARTPTS", n + 1, a.trim_start);
+        let tempo = atempo_chain(a.playback_rate);
+        if !tempo.is_empty() {
+            f += &format!(",{tempo}");
+        }
+        if a.pitch.abs() > 1e-3 {
+            let k = 2f32.powf(a.pitch / 12.0);
+            f += &format!(",aresample=48000,asetrate={:.2},aresample=48000", 48000.0 * k);
+            let back = atempo_chain(1.0 / k);
+            if !back.is_empty() {
+                f += &format!(",{back}");
+            }
+        }
         if a.volume_fn.is_some() {
             // Relative path (no Windows-style ':') so it is safe inside the filtergraph.
             let dir = std::path::Path::new(".rustmotion-tmp");
@@ -221,4 +289,25 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_b
         filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[aout]"));
     }
     (inputs, Some(filters.join(";")), temps)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tempo_chains_stay_in_range() {
+        assert_eq!(atempo_chain(1.0), "");
+        assert_eq!(atempo_chain(2.0), "atempo=2.000000");
+        assert_eq!(atempo_chain(0.25), "atempo=0.5,atempo=0.500000");
+    }
+
+    #[test]
+    fn rate_and_pitch_filters() {
+        let a = Audio::new("x.wav").playback_rate(2.0).pitch(12.0);
+        let (_, f, _) = ffmpeg_args(&[a], 30.0, 60, false, 0.0);
+        let f = f.unwrap();
+        assert!(f.contains("duration=4.0000"), "2 s of composition consume 4 s of source: {f}");
+        assert!(f.contains("atempo=2.000000") && f.contains("asetrate=96000.00") && f.contains("atempo=0.500000"), "{f}");
+    }
 }

@@ -244,8 +244,8 @@ fn arc_to(pb: &mut PathBuilder, x1: f32, y1: f32, rx: f32, ry: f32, rot_deg: f32
     let cx = cp * cxp - sp * cyp + (x1 + x2) / 2.0;
     let cy = sp * cxp + cp * cyp + (y1 + y2) / 2.0;
     let ang = |ux: f64, uy: f64, vx: f64, vy: f64| {
-        let a = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
-        a
+        
+        (ux * vy - uy * vx).atan2(ux * vx + uy * vy)
     };
     let ux = (x1p - cxp) / rx;
     let uy = (y1p - cyp) / ry;
@@ -552,7 +552,7 @@ pub fn interpolate_path(a: &Path, b: &Path, t: f32) -> Option<Path> {
     let mut pb = PathBuilder::new();
     for i in 0..count {
         let (c1, c2) = (ma.contours.get(i), mb.contours.get(i));
-        let closed = c1.map_or(true, |c| c.closed) && c2.map_or(true, |c| c.closed);
+        let closed = c1.is_none_or(|c| c.closed) && c2.is_none_or(|c| c.closed);
         let n = c1.into_iter().chain(c2).map(|c| (c.length() / 3.0) as usize).max().unwrap_or(0).clamp(24, 600);
         let pa = c1.map(|c| PathMeasure::resample(c, n)).unwrap_or_else(|| vec![cb; n]);
         let mut pb_pts = c2.map(|c| PathMeasure::resample(c, n)).unwrap_or_else(|| vec![ca; n]);

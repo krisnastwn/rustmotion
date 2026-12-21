@@ -298,6 +298,8 @@ pub struct CaptionStyle {
     pub line_height: f32,
     /// Words that have not been spoken yet are made slightly transparent.
     pub upcoming_opacity: f32,
+    /// Outline around each word (colour, width) — the classic TikTok look.
+    pub outline: Option<(Color, f32)>,
     /// "Pop" scale of the active word when it starts being spoken.
     pub pop: f32,
     pub uppercase: bool,
@@ -315,6 +317,7 @@ impl Default for CaptionStyle {
             max_width: 900.0,
             line_height: 1.25,
             upcoming_opacity: 1.0,
+            outline: None,
             pop: 1.12,
             uppercase: false,
         }
@@ -373,6 +376,9 @@ pub fn caption_page(page: &CaptionPage, ms: f64, font: &Font, style: &CaptionSty
             let spoken = ms >= t.from_ms;
             let color = if is_active { style.highlight } else { style.color };
             let mut node = text(w.clone(), font).at(x, y).size(s).fill(color);
+            if let Some((c, width)) = style.outline {
+                node = node.stroke(c, width);
+            }
             if !spoken && !is_active {
                 node = node.opacity(style.upcoming_opacity);
             }

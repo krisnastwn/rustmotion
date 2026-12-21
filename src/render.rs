@@ -146,8 +146,19 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
                 }
             }
         }
+        Node::RichText(r) => {
+            for n in rich_layout(r) {
+                draw(&n, pm, ts, opacity, ctx);
+            }
+        }
         Node::Text(t) => {
             let layout = t.font.layout_text(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
+            if let (Some(path), Some((paint, width))) = (&layout.path, &t.stroke) {
+                if let Some(p) = sk_paint(paint, opacity) {
+                    let st = Stroke { width: *width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+                    pm.stroke_path(path, &p, &st, ts, None);
+                }
+            }
             if let Some(path) = &layout.path {
                 if let Some(p) = sk_paint(&t.paint, opacity) {
                     pm.fill_path(path, &p, FillRule::Winding, ts, None);
@@ -169,6 +180,15 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             let sy = h / pixmap.height() as f32;
             let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
             pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, ts.pre_translate(*x, *y).pre_scale(sx, sy), None);
+        }
+        Node::Svg { svg, x, y, w, h } => {
+            let (sw, sh) = svg.size();
+            let t = ts.pre_translate(*x, *y).pre_scale(w / sw.max(1e-3), h / sh.max(1e-3));
+            if opacity >= 1.0 {
+                resvg::render(&svg.tree, t, &mut pm.as_mut());
+            } else if let Some(b) = rect_bounds(*x, *y, *w, *h, ts) {
+                with_layer(pm, b, 0.0, opacity, |layer, off| resvg::render(&svg.tree, off.pre_concat(t), &mut layer.as_mut()));
+            }
         }
         Node::Video(v) => {
             let fps = ctx.fps;
@@ -271,6 +291,28 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             let n = component(&child);
             draw(&n, pm, ts, opacity, &child);
         }
+        Node::MotionBlur { component, samples, shutter } => {
+            let n = (*samples).max(1);
+            if n == 1 || *shutter <= 0.0 {
+                draw(&component(ctx), pm, ts, opacity, ctx);
+                return;
+            }
+            let Some(mut layer) = Pixmap::new(pm.width(), pm.height()) else { return };
+            let mut acc = vec![0u32; layer.data().len()];
+            for i in 0..n {
+                let c = ctx.shifted(-shutter * i as f32 / n as f32);
+                layer.fill(tiny_skia::Color::TRANSPARENT);
+                draw(&component(&c), &mut layer, ts, 1.0, &c);
+                for (a, v) in acc.iter_mut().zip(layer.data()) {
+                    *a += *v as u32;
+                }
+            }
+            for (v, a) in layer.data_mut().iter_mut().zip(&acc) {
+                *v = ((*a + n / 2) / n) as u8;
+            }
+            let paint = PixmapPaint { opacity, ..Default::default() };
+            pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+        }
     }
 }
 
@@ -342,9 +384,12 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
         Node::Text(t) => {
             let layout = t.font.layout_text(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
             let b = layout.bounds()?;
-            rect_bounds(b.x(), b.y(), b.width(), b.height(), ts).map(|b| outset(b, 1.0))
+            let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
+            let sw = t.stroke.as_ref().map_or(0.0, |s| s.1 / 2.0 * k);
+            rect_bounds(b.x(), b.y(), b.width(), b.height(), ts).map(|b| outset(b, 1.0 + sw))
         }
-        Node::Image { x, y, w, h, .. } => rect_bounds(*x, *y, *w, *h, ts),
+        Node::RichText(r) => rich_layout(r).iter().filter_map(|n| bounds(n, ts, ctx)).reduce(union),
+        Node::Image { x, y, w, h, .. } | Node::Svg { x, y, w, h, .. } => rect_bounds(*x, *y, *w, *h, ts),
         Node::Video(v) => rect_bounds(v.x, v.y, v.w, v.h, ts),
         Node::Effect { child, effect } => {
             let b = bounds(child, ts, ctx)?;
@@ -381,6 +426,15 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
             let c = remap(ctx)?;
             bounds(&component(&c), ts, &c)
         }
+        Node::MotionBlur { component, shutter, .. } => {
+            let now = bounds(&component(ctx), ts, ctx);
+            let c = ctx.shifted(-shutter);
+            let before = bounds(&component(&c), ts, &c);
+            match (now, before) {
+                (Some(a), Some(b)) => Some(union(a, b)),
+                (a, b) => a.or(b),
+            }
+        }
     }
 }
 
@@ -392,7 +446,7 @@ fn leaf_count(children: &[Node], cap: usize) -> usize {
             Node::Empty => 0,
             Node::Group { children, .. } => leaf_count(children, cap),
             Node::Shape { fill: Some(_), stroke: Some(_), .. } => 2,
-            Node::Effect { .. } | Node::Sequence { .. } | Node::Mask { .. } | Node::Time { .. } => 2,
+            Node::Effect { .. } | Node::Sequence { .. } | Node::Mask { .. } | Node::Time { .. } | Node::MotionBlur { .. } => 2,
             _ => 1,
         };
         if n >= cap {
@@ -422,6 +476,111 @@ fn with_layer_blend(pm: &mut Pixmap, area: Rect, margin: f32, opacity: f32, blen
     pm.draw_pixmap(l as i32, t as i32, layer.as_ref(), &paint, Transform::identity(), None);
 }
 
+/// Lay out rich text as plain text nodes, one per styled word run.
+pub(crate) fn rich_layout(r: &crate::node::RichTextNode) -> Vec<Node> {
+    use crate::node::{Align, TextNode};
+    let base = &r.base;
+    struct Tok {
+        span: usize,
+        text: String,
+        width: f32,
+        brk: bool,
+    }
+    let style = |i: usize| {
+        let sp = &r.spans[i];
+        (sp.font.clone().unwrap_or_else(|| base.font.clone()), sp.size.unwrap_or(base.size))
+    };
+    // Tokens: one word + its trailing whitespace; `\n` forces a break.
+    let mut toks: Vec<Tok> = Vec::new();
+    for (i, sp) in r.spans.iter().enumerate() {
+        let (font, size) = style(i);
+        for (pi, para) in sp.text.split('\n').enumerate() {
+            if pi > 0 {
+                toks.push(Tok { span: i, text: String::new(), width: 0.0, brk: true });
+            }
+            let mut cur = String::new();
+            let mut after_space = false;
+            let flush = |cur: &mut String, toks: &mut Vec<Tok>| {
+                if !cur.is_empty() {
+                    let width = font.measure(cur, size, base.letter_spacing);
+                    toks.push(Tok { span: i, text: std::mem::take(cur), width, brk: false });
+                }
+            };
+            for ch in para.chars() {
+                if !ch.is_whitespace() && after_space {
+                    flush(&mut cur, &mut toks);
+                }
+                after_space = ch.is_whitespace() && !cur.trim().is_empty();
+                cur.push(ch);
+            }
+            flush(&mut cur, &mut toks);
+        }
+    }
+    // Greedy line filling.
+    let mut lines: Vec<Vec<Tok>> = vec![Vec::new()];
+    let mut line_w = 0.0;
+    for t in toks {
+        if t.brk {
+            lines.push(Vec::new());
+            line_w = 0.0;
+            continue;
+        }
+        let (font, size) = style(t.span);
+        if let Some(mw) = base.max_width {
+            let trimmed_w = font.measure(t.text.trim_end(), size, base.letter_spacing);
+            if !lines.last().unwrap().is_empty() && line_w + trimmed_w > mw {
+                lines.push(Vec::new());
+                line_w = 0.0;
+            }
+        }
+        line_w += t.width;
+        lines.last_mut().unwrap().push(t);
+    }
+    let mut out = Vec::new();
+    let mut top = base.y;
+    for line in &lines {
+        let max_size = line.iter().map(|t| style(t.span).1).fold(if line.is_empty() { base.size } else { 0.0 }, f32::max);
+        let asc = line.iter().map(|t| {
+            let (f, s) = style(t.span);
+            f.ascender(s)
+        }).fold(0.0, f32::max);
+        let width: f32 = line.iter().enumerate().map(|(k, t)| {
+            if k + 1 == line.len() {
+                let (f, s) = style(t.span);
+                f.measure(t.text.trim_end(), s, base.letter_spacing)
+            } else {
+                t.width
+            }
+        }).sum();
+        let mut x = match base.align {
+            Align::Left => base.x,
+            Align::Center => base.x - width / 2.0,
+            Align::Right => base.x - width,
+        };
+        for t in line {
+            let sp = &r.spans[t.span];
+            let (font, size) = style(t.span);
+            out.push(Node::Text(TextNode {
+                text: t.text.clone(),
+                font: font.clone(),
+                x,
+                y: top + asc - font.ascender(size),
+                size,
+                paint: sp.paint.clone().unwrap_or_else(|| base.paint.clone()),
+                align: Align::Left,
+                line_height: base.line_height,
+                letter_spacing: base.letter_spacing,
+                max_chars: None,
+                max_width: None,
+                stroke: sp.stroke.clone().or_else(|| base.stroke.clone()),
+            }));
+            x += t.width;
+        }
+        top += max_size * base.line_height;
+    }
+    out
+}
+
 fn visible_text(t: &crate::node::TextNode) -> String {
     match t.max_chars {
         Some(n) => t.text.chars().take(n).collect(),
@@ -445,12 +604,56 @@ mod tests {
     use std::sync::Arc;
 
     fn ctx() -> Ctx {
-        Ctx { frame: 0, global_frame: 0, fps: 30.0, width: 100, height: 100, duration: 10, props: Arc::new(HashMap::new()) }
+        Ctx { frame: 0, global_frame: 0, sub: 0.0, fps: 30.0, width: 100, height: 100, duration: 10, props: Arc::new(HashMap::new()) }
     }
 
     fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
         let c = pm.pixel(x, y).unwrap().demultiply();
         [c.red(), c.green(), c.blue(), c.alpha()]
+    }
+
+    #[test]
+    fn rich_text_wraps_and_styles_spans() {
+        use crate::node::{rich_text, span};
+        let Ok(font) = crate::font::Font::system_sans(false) else { return };
+        let n = rich_text([span("aaa "), span("bbb ").fill(Color::rgb(255, 0, 0)).size(96.0), span("ccc")], &font).size(48.0).wrap(1e6);
+        let Node::RichText(r) = &n else { panic!() };
+        let parts = rich_layout(r);
+        assert_eq!(parts.len(), 3);
+        let (Node::Text(a), Node::Text(b)) = (&parts[0], &parts[1]) else { panic!() };
+        assert!(b.x > a.x && b.size == 96.0);
+        // Baselines line up: the smaller span sits lower in its box.
+        assert!(a.y > b.y);
+        // Narrow width → each word on its own line.
+        let Node::RichText(r) = rich_text([span("aaa bbb ccc")], &font).size(48.0).wrap(10.0) else { panic!() };
+        let ys: Vec<f32> = rich_layout(&r).iter().map(|n| if let Node::Text(t) = n { t.y } else { 0.0 }).collect();
+        assert_eq!(ys.len(), 3);
+        assert!(ys[0] < ys[1] && ys[1] < ys[2]);
+    }
+
+    #[test]
+    fn text_stroke_widens_the_glyphs() {
+        let Ok(font) = crate::font::Font::system_sans(true) else { return };
+        let plain = crate::node::text("I", &font).size(80.0).at(10.0, 0.0).fill(Color::WHITE);
+        let outlined = plain.clone().stroke(Color::BLACK, 10.0);
+        let b0 = bounds(&plain, Transform::identity(), &ctx()).unwrap();
+        let b1 = bounds(&outlined, Transform::identity(), &ctx()).unwrap();
+        assert!(b1.width() >= b0.width() + 9.0);
+    }
+
+    #[test]
+    fn motion_blur_smears_moving_objects() {
+        // A box moving 20 px/frame, 4 samples over a 360° shutter: the trail is semi-transparent.
+        let n = crate::node::motion_blur(4, 360.0, |c| rect(c.f() * 20.0, 0.0, 30.0, 10.0).fill(Color::rgb(255, 0, 0)));
+        let mut pm = Pixmap::new(100, 10).unwrap();
+        let mut c = ctx();
+        c.frame = 2;
+        draw(&n, &mut pm, Transform::identity(), 1.0, &c);
+        // Samples at x = 40, 35, 30, 25 (each 30 wide).
+        assert_eq!(px(&pm, 50, 5)[3], 255, "covered by every sample");
+        assert_eq!(px(&pm, 27, 5)[3], 64, "one sample of four");
+        assert_eq!(px(&pm, 37, 5)[3], 191, "three samples of four");
+        assert_eq!(px(&pm, 80, 5)[3], 0);
     }
 
     #[test]

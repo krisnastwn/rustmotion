@@ -18,6 +18,8 @@
 //! }
 //! ```
 
+#![allow(clippy::should_implement_trait, clippy::type_complexity, clippy::too_many_arguments)]
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -27,13 +29,18 @@ pub mod audio_viz;
 pub mod captions;
 pub mod effects;
 pub mod font;
+pub mod google_fonts;
+pub mod images;
+pub mod lottie;
 pub mod node;
 pub mod paths;
+pub mod player;
 pub mod project;
 pub mod random;
 pub mod render;
 pub mod shapes;
 pub mod studio;
+pub mod three;
 pub mod timeline;
 pub mod transitions;
 pub mod video;
@@ -49,6 +56,9 @@ pub struct Ctx {
     /// Absolute frame in the composition (unaffected by `Sequence`) — e.g. for
     /// syncing audio visualisation with the composition's music.
     pub global_frame: i64,
+    /// Fraction of a frame (0..1) added to `frame` — non-zero only while rendering
+    /// motion-blur samples. `f()`, `time()` and `progress()` include it.
+    pub sub: f32,
     pub fps: f32,
     pub width: u32,
     pub height: u32,
@@ -58,17 +68,24 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    /// Frame as `f32` (handy for `interpolate`).
+    /// Frame as `f32`, including the sub-frame offset (use this for animation so
+    /// [motion blur](crate::node::motion_blur) gets in-between positions).
     pub fn f(&self) -> f32 {
-        self.frame as f32
+        self.frame as f32 + self.sub
     }
-    /// Time in seconds.
+    /// Time in seconds (sub-frame accurate).
     pub fn time(&self) -> f32 {
-        self.frame as f32 / self.fps
+        self.f() / self.fps
     }
     /// Progress 0..=1 within the current duration.
     pub fn progress(&self) -> f32 {
-        if self.duration <= 1 { 1.0 } else { self.frame as f32 / (self.duration - 1) as f32 }
+        if self.duration <= 1 { 1.0 } else { self.f() / (self.duration - 1) as f32 }
+    }
+    /// This context moved by `df` frames (may be fractional).
+    pub fn shifted(&self, df: f32) -> Ctx {
+        let t = self.f() + df;
+        let frame = t.floor() as i64;
+        Ctx { frame, global_frame: self.global_frame + (frame - self.frame), sub: t - t.floor(), ..self.clone() }
     }
     pub fn center(&self) -> (f32, f32) {
         (self.width as f32 / 2.0, self.height as f32 / 2.0)
@@ -115,6 +132,8 @@ pub mod prelude {
     pub use crate::effects::{ColorMatrix, Effect, Rotate3d};
     pub use crate::captions::{Caption, CaptionPage, CaptionStyle};
     pub use crate::font::Font;
+    pub use crate::lottie::{lottie, lottie_with, Lottie};
+    pub use crate::images::{gif, gif_with, load_image, svg, Gif, LoopBehavior, Svg};
     pub use crate::paths::{evolve_path, interpolate_path, parse_svg, path_length, point_at_length, trim_path, PathMeasure, PointAt};
     pub use crate::shapes::{ellipse, heart, pie, regular_polygon, star, triangle, Pointing};
     pub use crate::video::Video;
@@ -122,6 +141,7 @@ pub mod prelude {
     pub use crate::project::{Metadata, PropKind, RenderProgress, Composition, Project, RenderOptions};
     pub use crate::random::{noise2d, noise3d, random, random_range};
     pub use crate::transitions::{Presentation, TransitionSeries};
+    pub use crate::three::{vec3, Camera, Mesh, Object3d, Scene3d, Vec3};
     pub use tiny_skia::BlendMode;
     pub use crate::Ctx;
 }

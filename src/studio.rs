@@ -171,20 +171,22 @@ fn schema_json(c: &Composition) -> String {
 
 /// JSON for one composition with the metadata from `resolve(props)`.
 fn comp_json(orig: &Composition, overrides: &HashMap<String, String>) -> String {
-    let (c, error) = match orig.resolve(overrides) {
-        Ok((c, _)) => (c, None),
-        Err(e) => (orig.clone(), Some(e)),
+    let (c, props, error) = match orig.resolve(overrides) {
+        Ok((c, p)) => (c, p, None),
+        Err(e) => (orig.clone(), orig.merged_props(overrides), Some(e)),
     };
     let audio: Vec<String> = c
-        .audio
+        .all_audio(&props)
         .iter()
         .map(|a| {
             let end = a.audible_end(c.duration, c.fps);
             // Per-frame volume (including volume_fn) so the preview matches the render.
             let vols: Vec<String> = (0..(end - a.from).max(0)).map(|f| format!("{:.4}", a.volume_at(f))).collect();
             format!(
-                "{{\"path\":{},\"from\":{},\"end\":{},\"trimStart\":{},\"fadeIn\":{},\"fadeOut\":{},\"loop\":{},\"volumes\":[{}]}}",
+                "{{\"path\":{},\"rate\":{},\"pitch\":{},\"from\":{},\"end\":{},\"trimStart\":{},\"fadeIn\":{},\"fadeOut\":{},\"loop\":{},\"volumes\":[{}]}}",
                 json_str(&a.path),
+                a.playback_rate,
+                a.pitch,
                 a.from,
                 end,
                 a.trim_start,
@@ -209,7 +211,16 @@ fn comp_json(orig: &Composition, overrides: &HashMap<String, String>) -> String 
 }
 
 fn compositions_json(p: &Project) -> String {
-    let comps: Vec<String> = p.compositions.iter().map(|c| comp_json(c, &HashMap::new())).collect();
+    // Props saved while this server runs are shown as the new defaults right away.
+    let saved = crate::project::load_saved_props();
+    let comps: Vec<String> = p
+        .compositions
+        .iter()
+        .map(|c| match saved.get(&c.id) {
+            Some(v) => comp_json(&c.clone().with_defaults(v), &HashMap::new()),
+            None => comp_json(c, &HashMap::new()),
+        })
+        .collect();
     format!("[{}]", comps.join(","))
 }
 
@@ -230,15 +241,14 @@ fn timeline_json(c: &Composition, overrides: &HashMap<String, String>) -> Result
     Ok(format!("[{}]", rows.join(",")))
 }
 
-// Background render jobs
-// Job render di background
+// Background render jobs (a queue: one render at a time)
 // ----------------------------------------------------------------------------
 
 #[derive(Clone)]
 struct Job {
     comp: String,
     output: String,
-    state: &'static str, // running | done | error | cancelled
+    state: &'static str, // queued | running | done | error | cancelled
     done: i64,
     total: i64,
     fps: f32,
@@ -281,43 +291,81 @@ fn start_job(orig: &Composition, fmt: &str, overrides: HashMap<String, String>) 
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let total = if fmt == "mp3" || fmt == "wav" { 1 } else { c.duration };
-    let job = Job { comp: c.id.clone(), output: out.clone(), state: "running", done: 0, total, fps: 0.0, seconds: 0.0, error: None, cancel: cancel.clone() };
+    let job = Job { comp: c.id.clone(), output: out.clone(), state: "queued", done: 0, total, fps: 0.0, seconds: 0.0, error: None, cancel: cancel.clone() };
     jobs().lock().unwrap().insert(id, job);
-    println!("  studio: merender {} → {out} (job {id})", c.id);
-    let orig = orig.clone();
-    std::thread::spawn(move || {
-        let t0 = Instant::now();
-        let opts = RenderOptions { props: overrides, quiet: true, cancel: Some(cancel.clone()), ..RenderOptions::new(&out) }.on_progress(move |p| {
-            if let Some(j) = jobs().lock().unwrap().get_mut(&id) {
-                (j.done, j.total, j.fps) = (p.done, p.total, p.fps);
-                j.seconds = t0.elapsed().as_secs_f32();
-            }
-        });
-        let r = orig.render_video(&opts);
-        let mut all = jobs().lock().unwrap();
-        if let Some(j) = all.get_mut(&id) {
-            j.seconds = t0.elapsed().as_secs_f32();
-            match r {
-                Ok(()) => {
-                    j.state = "done";
-                    j.done = j.total;
-                    j.output = std::fs::canonicalize(&j.output).map(|p| p.display().to_string()).unwrap_or(j.output.clone());
-                }
-                Err(_) if j.cancel.load(Ordering::Relaxed) => {
-                    j.state = "cancelled";
-                    // Delete the half-written video file (PNG sequences are left alone).
-                    if Path::new(&j.output).is_file() {
-                        let _ = std::fs::remove_file(&j.output);
+    println!("  studio: queued {} → {out} (job {id})", c.id);
+    let (lock, cv) = queue();
+    lock.lock().unwrap().push_back((id, orig.clone(), overrides));
+    cv.notify_one();
+    Ok(id)
+}
+
+type QueueItem = (u64, Composition, HashMap<String, String>);
+
+/// The render queue; the worker thread starts with the first job.
+fn queue() -> &'static (Mutex<std::collections::VecDeque<QueueItem>>, std::sync::Condvar) {
+    static Q: OnceLock<(Mutex<std::collections::VecDeque<QueueItem>>, std::sync::Condvar)> = OnceLock::new();
+    static WORKER: std::sync::Once = std::sync::Once::new();
+    let q = Q.get_or_init(Default::default);
+    WORKER.call_once(|| {
+        std::thread::spawn(|| loop {
+            let (lock, cv) = queue();
+            let item = {
+                let mut g = lock.lock().unwrap();
+                loop {
+                    if let Some(x) = g.pop_front() {
+                        break x;
                     }
+                    g = cv.wait(g).unwrap();
                 }
-                Err(e) => {
-                    j.state = "error";
-                    j.error = Some(e);
-                }
-            }
+            };
+            run_job(item);
+        });
+    });
+    q
+}
+
+fn run_job((id, orig, overrides): QueueItem) {
+    let (out, cancel) = {
+        let mut all = jobs().lock().unwrap();
+        let Some(j) = all.get_mut(&id) else { return };
+        if j.cancel.load(Ordering::Relaxed) {
+            j.state = "cancelled";
+            return;
+        }
+        j.state = "running";
+        (j.output.clone(), j.cancel.clone())
+    };
+    let t0 = Instant::now();
+    let opts = RenderOptions { props: overrides, quiet: true, cancel: Some(cancel), ..RenderOptions::new(&out) }.on_progress(move |p| {
+        if let Some(j) = jobs().lock().unwrap().get_mut(&id) {
+            (j.done, j.total, j.fps) = (p.done, p.total, p.fps);
+            j.seconds = t0.elapsed().as_secs_f32();
         }
     });
-    Ok(id)
+    let r = orig.render_video(&opts);
+    let mut all = jobs().lock().unwrap();
+    if let Some(j) = all.get_mut(&id) {
+        j.seconds = t0.elapsed().as_secs_f32();
+        match r {
+            Ok(()) => {
+                j.state = "done";
+                j.done = j.total;
+                j.output = std::fs::canonicalize(&j.output).map(|p| p.display().to_string()).unwrap_or(j.output.clone());
+            }
+            Err(_) if j.cancel.load(Ordering::Relaxed) => {
+                j.state = "cancelled";
+                // Delete the half-written video file (PNG sequences are left alone).
+                if Path::new(&j.output).is_file() {
+                    let _ = std::fs::remove_file(&j.output);
+                }
+            }
+            Err(e) => {
+                j.state = "error";
+                j.error = Some(e);
+            }
+        }
+    }
 }
 
 /// Props from the query `p.<key>=<value>`.
@@ -326,7 +374,7 @@ fn props_from(q: &HashMap<String, String>) -> HashMap<String, String> {
 }
 
 fn find<'a>(p: &'a Project, q: &HashMap<String, String>) -> Result<&'a Composition, String> {
-    let id = q.get("comp").ok_or("parameter comp wajib")?;
+    let id = q.get("comp").ok_or("parameter comp is required")?;
     p.get(id).ok_or_else(|| format!("composition '{id}' does not exist"))
 }
 
@@ -392,8 +440,9 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
                 Err(e) => return err(&mut stream, "404 Not Found", e),
             };
             let i: usize = req.query.get("i").and_then(|f| f.parse().ok()).unwrap_or(usize::MAX);
-            let c = c.resolve(&props_from(&req.query)).map(|r| r.0).unwrap_or_else(|_| c.clone());
-            let Some(a) = c.audio.get(i) else { return err(&mut stream, "404 Not Found", "track does not exist".into()) };
+            let (c, props) = c.resolve(&props_from(&req.query)).unwrap_or_else(|_| (c.clone(), c.merged_props(&HashMap::new())));
+            let tracks = c.all_audio(&props);
+            let Some(a) = tracks.get(i) else { return err(&mut stream, "404 Not Found", "track does not exist".into()) };
             let data = match std::fs::read(&a.path) {
                 Ok(d) => d,
                 Err(e) => return err(&mut stream, "404 Not Found", e.to_string()),
@@ -429,11 +478,30 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
             let body: Vec<String> = ids.iter().map(|id| job_json(*id, &all[id])).collect();
             respond(&mut stream, "200 OK", "application/json", "", format!("[{}]", body.join(",")).as_bytes())
         }
+        ("POST", "/api/props/save") | ("POST", "/api/props/reset") => {
+            let c = match find(project, &req.query) {
+                Ok(c) => c,
+                Err(e) => return err(&mut stream, "404 Not Found", e),
+            };
+            let props = props_from(&req.query);
+            let r = if req.path.ends_with("save") {
+                c.resolve(&props).and_then(|_| crate::project::save_props(&c.id, Some(&props)))
+            } else {
+                crate::project::save_props(&c.id, None)
+            };
+            match r {
+                Ok(()) => respond(&mut stream, "200 OK", "application/json", "", b"{\"ok\":true}"),
+                Err(e) => respond(&mut stream, "400 Bad Request", "application/json", "", format!("{{\"ok\":false,\"error\":{}}}", json_str(&e)).as_bytes()),
+            }
+        }
         ("POST", "/api/jobs/cancel") => {
             let id: u64 = req.query.get("job").and_then(|j| j.parse().ok()).unwrap_or(0);
-            match jobs().lock().unwrap().get(&id) {
+            match jobs().lock().unwrap().get_mut(&id) {
                 Some(j) => {
                     j.cancel.store(true, Ordering::Relaxed);
+                    if j.state == "queued" {
+                        j.state = "cancelled";
+                    }
                     respond(&mut stream, "200 OK", "application/json", "", b"{\"ok\":true}")
                 }
                 None => err(&mut stream, "404 Not Found", "job does not exist".into()),

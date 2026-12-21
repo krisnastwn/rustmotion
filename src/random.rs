@@ -132,7 +132,8 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 }
 
 fn grad2(h: u8, x: f32, y: f32) -> f32 {
-    const G: [(f32, f32); 8] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7071, 0.7071), (-0.7071, 0.7071), (0.7071, -0.7071), (-0.7071, -0.7071)];
+    const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    const G: [(f32, f32); 8] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (D, D), (-D, D), (D, -D), (-D, -D)];
     let (gx, gy) = G[(h & 7) as usize];
     gx * x + gy * y
 }
@@ -212,7 +213,7 @@ mod tests {
         assert_eq!(random("a"), random("a"));
         assert_eq!(random(42), random(42i64));
         let n = 10_000;
-        let mean: f32 = (0..n).map(|i| random(i)).sum::<f32>() / n as f32;
+        let mean: f32 = (0..n).map(random).sum::<f32>() / n as f32;
         assert!((mean - 0.5).abs() < 0.02, "mean {mean}");
         assert!((0..n).all(|i| (0.0..1.0).contains(&random(("x", i)))));
     }

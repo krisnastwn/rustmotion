@@ -304,7 +304,7 @@ mod tests {
     use tiny_skia::{Pixmap, Transform};
 
     fn ctx(frame: i64) -> Ctx {
-        Ctx { frame, global_frame: frame, fps: 30.0, width: 100, height: 50, duration: 100, props: Arc::new(HashMap::new()) }
+        Ctx { frame, global_frame: frame, sub: 0.0, fps: 30.0, width: 100, height: 50, duration: 100, props: Arc::new(HashMap::new()) }
     }
 
     fn render(n: &Node, f: i64) -> Pixmap {

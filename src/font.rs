@@ -160,6 +160,18 @@ impl<'a> colr::Painter<'a> for ColrPainter<'_, 'a> {
 #[derive(Clone)]
 pub struct Font {
     faces: Arc<Vec<Arc<Vec<u8>>>>,
+    /// Variable-font axis settings, e.g. `wght` = 650.
+    variations: Arc<Vec<rustybuzz::Variation>>,
+}
+
+/// One axis of a variable font.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontAxis {
+    /// 4-letter tag, e.g. `wght`, `wdth`, `slnt`, `opsz`.
+    pub tag: String,
+    pub min: f32,
+    pub default: f32,
+    pub max: f32,
 }
 
 /// A single shaped glyph, already in pixels.
@@ -170,6 +182,11 @@ pub struct PositionedGlyph {
     pub x: f32,
     pub y: f32,
     pub advance: f32,
+}
+
+fn registered() -> &'static Mutex<Vec<Arc<Vec<u8>>>> {
+    static R: OnceLock<Mutex<Vec<Arc<Vec<u8>>>>> = OnceLock::new();
+    R.get_or_init(Default::default)
 }
 
 const REGULAR: &[&str] = &[
@@ -213,13 +230,31 @@ const WIDE_BOLD: &[&str] = &[
 impl Font {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
         rustybuzz::Face::from_slice(&data, 0).ok_or("invalid font")?;
-        Ok(Self { faces: Arc::new(vec![Arc::new(data)]) })
+        Ok(Self { faces: Arc::new(vec![Arc::new(data)]), variations: Arc::new(Vec::new()) })
     }
 
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
         let p = path.as_ref();
         let data = std::fs::read(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         Self::from_bytes(data).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    /// Register font data to use when no system font is found — e.g. in the browser
+    /// (WebAssembly player), where there are no font files. The first registered font is
+    /// the default; the others are its fallbacks.
+    pub fn register(data: Vec<u8>) -> Result<(), String> {
+        rustybuzz::Face::from_slice(&data, 0).ok_or("invalid font")?;
+        registered().lock().map_err(|e| e.to_string())?.push(Arc::new(data));
+        Ok(())
+    }
+
+    /// All registered fonts as one font with fallbacks (see [`Font::register`]).
+    pub fn registered() -> Result<Self, String> {
+        let faces = registered().lock().map_err(|e| e.to_string())?.clone();
+        if faces.is_empty() {
+            return Err("no system font found and none registered (Font::register)".into());
+        }
+        Ok(Self { faces: Arc::new(faces), variations: Arc::new(Vec::new()) })
     }
 
     /// Try several paths in order; use the first that succeeds.
@@ -238,7 +273,42 @@ impl Font {
                 v.push(f.clone());
             }
         }
-        Font { faces: Arc::new(v) }
+        Font { faces: Arc::new(v), variations: self.variations.clone() }
+    }
+
+    /// Set a variable-font axis (e.g. `"wght"`, `"wdth"`, `"slnt"`), like CSS `font-variation-settings`.
+    /// Values are clamped to the axis range by the font; unknown axes are ignored.
+    ///
+    /// ```no_run
+    /// # use rustmotion::prelude::*;
+    /// let inter = Font::load("InterVariable.ttf").unwrap();
+    /// let semi_bold = inter.variation("wght", 600.0);
+    /// ```
+    pub fn variation(&self, axis: &str, value: f32) -> Font {
+        let tag = rustybuzz::ttf_parser::Tag::from_bytes_lossy(axis.as_bytes());
+        let mut v: Vec<rustybuzz::Variation> = self.variations.iter().filter(|x| x.tag != tag).copied().collect();
+        v.push(rustybuzz::Variation { tag, value });
+        Font { faces: self.faces.clone(), variations: Arc::new(v) }
+    }
+
+    /// Shortcut for `variation("wght", w)` — CSS `font-weight` on a variable font.
+    pub fn weight(&self, w: f32) -> Font {
+        self.variation("wght", w)
+    }
+
+    /// The variation axes of the primary font (empty for a static font).
+    pub fn axes(&self) -> Vec<FontAxis> {
+        let f = rustybuzz::ttf_parser::Face::parse(&self.faces[0], 0).expect("font was validated at load time");
+        f.variation_axes()
+            .into_iter()
+            .map(|a| FontAxis { tag: String::from_utf8_lossy(&a.tag.to_bytes()).into_owned(), min: a.min_value, default: a.def_value, max: a.max_value })
+            .collect()
+    }
+
+    /// Distance from the top of a line box to the baseline at `size`.
+    pub fn ascender(&self, size: f32) -> f32 {
+        let f = self.face(0);
+        f.ascender() as f32 * size / f.units_per_em() as f32
     }
 
     /// The system's default sans-serif font, automatically given a wide-coverage fallback
@@ -247,9 +317,9 @@ impl Font {
         let base = if let Ok(p) = std::env::var("RUSTMOTION_FONT") {
             Self::load(p)?
         } else if bold {
-            Self::find(BOLD).or_else(|_| Self::find(REGULAR))?
+            Self::find(BOLD).or_else(|_| Self::find(REGULAR)).or_else(|_| Self::registered())?
         } else {
-            Self::find(REGULAR)?
+            Self::find(REGULAR).or_else(|_| Self::registered())?
         };
         let wide = if bold { Self::find(WIDE_BOLD).or_else(|_| Self::find(WIDE)) } else { Self::find(WIDE) };
         let base = match wide {
@@ -268,7 +338,11 @@ impl Font {
     }
 
     fn face(&self, i: usize) -> rustybuzz::Face<'_> {
-        rustybuzz::Face::from_slice(&self.faces[i], 0).expect("font was validated at load time")
+        let mut f = rustybuzz::Face::from_slice(&self.faces[i], 0).expect("font was validated at load time");
+        if !self.variations.is_empty() {
+            f.set_variations(&self.variations);
+        }
+        f
     }
 
     /// Shape one line: returns glyphs in visual order (left→right) + the total width.

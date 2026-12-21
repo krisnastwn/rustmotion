@@ -1,0 +1,11 @@
+[package]
+name = "my-video"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Until it is on crates.io, use the git version:
+rustmotion = { git = "https://github.com/krisnastwn/rustmotion" }
+
+[profile.dev]
+opt-level = 2

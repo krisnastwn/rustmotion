@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rustmotion web player</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b0d12; color: #e6e8ee;
+    font: 14px system-ui, sans-serif; }
+  .wrap { width: min(960px, 96vw); }
+  canvas { width: 100%; display: block; border-radius: 10px; box-shadow: 0 10px 40px rgba(0,0,0,.5); cursor: pointer; }
+  .rm-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+  .rm-controls input[type=range] { flex: 1; accent-color: #f97316; }
+  .rm-controls button { background: #191d27; color: inherit; border: 1px solid #262b38; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  .rm-controls [data-act=props] { flex-basis: 100%; display: flex; gap: 16px; color: #8b92a5; }
+  #status { color: #8b92a5; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <canvas id="view"></canvas>
+  <div id="controls"></div>
+  <div id="status">Loading…</div>
+</div>
+<script type="module">
+  import { RustmotionPlayer } from './rustmotion-player.js';
+  try {
+    const player = await RustmotionPlayer.create({
+      wasm: 'demo.wasm',
+      canvas: document.getElementById('view'),
+      controls: document.getElementById('controls'),
+      // Browsers have no font files for WebAssembly: give the player one (any .ttf/.otf you may use).
+      fonts: ['https://raw.githubusercontent.com/google/fonts/main/ofl/inter/Inter%5Bopsz,wght%5D.ttf'],
+      autoplay: true,
+      loop: true,
+    });
+    const st = document.getElementById('status');
+    st.textContent = `${player.info.id}: ${player.info.width}×${player.info.height}, ${player.duration} frames @ ${player.fps} fps — rendered live in WebAssembly`;
+    window.player = player;
+  } catch (e) {
+    document.getElementById('status').textContent = 'Failed to load: ' + e;
+  }
+</script>
+</body>
+</html>
