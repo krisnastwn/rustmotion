@@ -1,9 +1,12 @@
 name: Release
 
-# Push a tag like v0.2.0 to publish a GitHub release with notes taken from CHANGELOG.md.
+# Two ways to publish a release (notes come from CHANGELOG.md):
+#   1. Push a tag:  git tag v0.2.0 && git push origin v0.2.0
+#   2. GitHub → Actions → Release → "Run workflow" (creates the tag vX.Y.Z from Cargo.toml on main)
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -16,21 +19,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
-      - name: Check that the tag matches Cargo.toml
+      - name: Work out the version
         run: |
           v="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
-          test "v$v" = "${GITHUB_REF_NAME}" || { echo "Cargo.toml has $v but the tag is ${GITHUB_REF_NAME}"; exit 1; }
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            test "v$v" = "${GITHUB_REF_NAME}" || { echo "Cargo.toml has $v but the tag is ${GITHUB_REF_NAME}"; exit 1; }
+          fi
+          echo "VERSION=$v" >> "$GITHUB_ENV"
       - name: Build the web player demo
         run: |
           cd examples/web-player && ./build.sh
           mkdir -p ../../dist && cp demo.wasm ../../dist/ && cp ../../player/rustmotion-player.js ../../dist/
       - name: Extract release notes
         run: |
-          v="${GITHUB_REF_NAME#v}"
-          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
-          test -s notes.md || echo "Release $v" > notes.md
+          awk -v v="$VERSION" '$0 ~ "^## \\[" v "\\]" {f=1; next} /^## \[/ {f=0} f' CHANGELOG.md > notes.md
+          test -s notes.md || echo "Release $VERSION" > notes.md
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          name: v${{ env.VERSION }}
           body_path: notes.md
           files: |
             dist/demo.wasm
