@@ -92,7 +92,7 @@ pub mod prelude {
     pub use crate::anim::*;
     pub use crate::audio::Audio;
     pub use crate::audio_viz::{AudioData, SpectrumOptions};
-    pub use crate::effects::{ColorMatrix, Effect};
+    pub use crate::effects::{ColorMatrix, Effect, Rotate3d};
     pub use crate::font::Font;
     pub use crate::video::Video;
     pub use crate::node::*;

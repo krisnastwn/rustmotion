@@ -5,7 +5,7 @@ use tiny_skia::{
     Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
-use crate::effects::{apply_color_matrix, gaussian_blur, tint, Effect};
+use crate::effects::{apply_color_matrix, gaussian_blur, tint, warp_quad, Effect, Rotate3d};
 use crate::node::{Color, Node, Paint, Shape};
 use crate::Ctx;
 
@@ -217,6 +217,16 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
                         draw(child, layer, off.pre_concat(ts), opacity, ctx);
                     });
                 }
+                Effect::Rotate3d(r) => {
+                    // Render datar ke layer, lalu "tempel" ke segi empat hasil proyeksi 3D.
+                    let (l, t) = (b.left().floor(), b.top().floor());
+                    let (w, h) = ((b.right().ceil() - l).max(1.0), (b.bottom().ceil() - t).max(1.0));
+                    let Some(layer_rect) = Rect::from_xywh(l, t, w, h) else { return };
+                    let Some(quad) = project_rect(&r, layer_rect, ts) else { return };
+                    let Some(mut layer) = Pixmap::new(w as u32, h as u32) else { return };
+                    draw(child, &mut layer, Transform::from_translate(-l, -t).pre_concat(ts), opacity, ctx);
+                    warp_quad(pm, &layer, (0.0, 0.0, w, h), quad);
+                }
             }
         }
         Node::Mask { child, mask, invert } => {
@@ -259,6 +269,25 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
 
 fn union(a: Rect, b: Rect) -> Rect {
     Rect::from_ltrb(a.left().min(b.left()), a.top().min(b.top()), a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a)
+}
+
+/// Proyeksikan titik perangkat (x, y) dengan rotasi 3D yang titik asalnya di koordinat lokal.
+fn project_point(r: &Rotate3d, x: f32, y: f32, ts: Transform) -> Option<(f32, f32)> {
+    let ox = ts.sx * r.cx + ts.kx * r.cy + ts.tx;
+    let oy = ts.ky * r.cx + ts.sy * r.cy + ts.ty;
+    let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt().max(1e-3);
+    let scaled = Rotate3d { tz: r.tz * k, ..*r };
+    scaled.project(x, y, ox, oy, r.perspective * k)
+}
+
+/// Sudut-sudut `b` setelah proyeksi (kiri-atas, kanan-atas, kanan-bawah, kiri-bawah).
+fn project_rect(r: &Rotate3d, b: Rect, ts: Transform) -> Option<[(f32, f32); 4]> {
+    Some([
+        project_point(r, b.left(), b.top(), ts)?,
+        project_point(r, b.right(), b.top(), ts)?,
+        project_point(r, b.right(), b.bottom(), ts)?,
+        project_point(r, b.left(), b.bottom(), ts)?,
+    ])
 }
 
 fn intersect(a: Rect, b: Rect) -> Option<Rect> {
@@ -311,6 +340,17 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
             Some(match *effect {
                 Effect::Blur(s) => outset(b, s * k * 3.0),
                 Effect::ColorMatrix(_) | Effect::Blend(_) => b,
+                Effect::Rotate3d(r) => {
+                    let q = project_rect(&r, b, ts)?;
+                    let xs = q.map(|p| p.0);
+                    let ys = q.map(|p| p.1);
+                    Rect::from_ltrb(
+                        xs.iter().cloned().fold(f32::MAX, f32::min),
+                        ys.iter().cloned().fold(f32::MAX, f32::min),
+                        xs.iter().cloned().fold(f32::MIN, f32::max),
+                        ys.iter().cloned().fold(f32::MIN, f32::max),
+                    )?
+                }
                 Effect::Shadow { blur, dx, dy, .. } => {
                     let (ox, oy) = (ts.sx * dx + ts.kx * dy, ts.ky * dx + ts.sy * dy);
                     union(b, outset(translate_rect(b, ox, oy), blur * k * 3.0))

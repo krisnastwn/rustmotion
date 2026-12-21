@@ -207,15 +207,17 @@ Supercalifragilistikekspialidosius. Judul di atas memakai fit() agar selalu pas 
     let size = bold.fit_size(title, box_w - 60.0);
     let (_, body_h) = regular.measure_text(body, 30.0, 1.45, 0.0, Some(box_w - 60.0));
     let card_h = size * 1.1 + body_h + 100.0;
-    group([
-        scene_bg(ctx, "#1e1b4b", "#0f172a"),
-        label("Wrap · fitText · measureText", regular),
+    let t = ctx.time();
+    let card = group([
         rect(x, 130.0, box_w, card_h).radius(24.0).fill(Color::hex("#ffffff").with_alpha(0.07)).stroke(Color::hex("#ffffff").with_alpha(0.15), 1.5),
         text(title, bold).size(size).align(Align::Center).at(W / 2.0, 140.0 + size * 0.05),
         text(body, regular).size(30.0).line_height(1.45).wrap(box_w - 60.0).at(x + 30.0, 170.0 + size * 1.1).fill(Color::hex("#cbd5e1")),
         // Garis bantu lebar kotak (memperlihatkan wrap mengikuti lebar).
         line(x, 130.0 + card_h + 16.0, x + box_w, 130.0 + card_h + 16.0).stroke(Color::hex("#f97316"), 3.0),
     ])
+    // Kemiringan 3D halus (perspektif sungguhan).
+    .rotate_3d(6.0 * (t * 1.3).sin(), 10.0 * (t * 0.9).cos(), W / 2.0, 130.0 + card_h / 2.0);
+    group([scene_bg(ctx, "#1e1b4b", "#0f172a"), label("Wrap · fitText · measureText · 3D", regular), card])
 }
 
 fn p_noise(ctx: &Ctx, bold: &Font, regular: &Font) -> Node {
@@ -446,13 +448,13 @@ fn main() {
         let (b5, r5) = (bold.clone(), regular.clone());
         TransitionSeries::new()
             .then(80, move |ctx| p_text(ctx, &b, &r))
-            .transition(Presentation::slide_from_right(), 20)
+            .transition(Presentation::cube(rustmotion::transitions::Direction::FromRight), 20)
             .then(80, move |ctx| p_noise(ctx, &b2, &r2))
             .transition(Presentation::clock_wipe(), 25)
             .then(95, move |ctx| p_media(ctx, &c3, &b3, &r3))
             .transition(Presentation::iris(), 25)
             .then(95, move |ctx| p_audio(ctx, &m4, &b4, &r4))
-            .transition(Presentation::zoom(), 20)
+            .transition(Presentation::flip(), 20)
             .then(40, move |ctx| p_end(ctx, &b5, &r5))
     };
     let paket_total = paket.total();

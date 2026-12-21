@@ -16,6 +16,7 @@
 use std::sync::Arc;
 
 use crate::anim::Easing;
+use crate::effects::Rotate3d;
 use crate::node::{polygon, rect, sequence, Color, Component, Node};
 use crate::Ctx;
 
@@ -46,8 +47,10 @@ pub enum Presentation {
     Iris,
     /// Scene lama mengecil & memudar, scene baru membesar dari sedikit lebih besar.
     Zoom,
-    /// Kartu berbalik horizontal (aproksimasi 2D).
+    /// Kartu berbalik 3D mengelilingi sumbu Y, dengan perspektif.
     Flip,
+    /// Scene berada di sisi-sisi kubus 3D yang berputar.
+    Cube(Direction),
     Custom(PresentFn),
 }
 
@@ -75,6 +78,9 @@ impl Presentation {
     }
     pub fn flip() -> Self {
         Self::Flip
+    }
+    pub fn cube(d: Direction) -> Self {
+        Self::Cube(d)
     }
     pub fn custom(f: impl Fn(Node, f32, bool, &Ctx) -> Node + Send + Sync + 'static) -> Self {
         Self::Custom(Arc::new(f))
@@ -135,12 +141,39 @@ impl Presentation {
                 }
             }
             Presentation::Flip => {
-                // Paruh pertama: scene lama menyempit; paruh kedua: scene baru melebar.
-                let s = if entering { ((p - 0.5) * 2.0).max(0.0) } else { (1.0 - 2.0 * p).max(0.0) };
-                if s <= 0.0 {
-                    return Node::Empty;
-                }
-                node.scale_xy_at(s, 1.0, cx, cy)
+                // Paruh pertama: scene lama berputar 0→90°; paruh kedua: scene baru −90→0°.
+                // Kartu sedikit menjauh di tengah putaran agar terasa bervolume.
+                let tz = -0.25 * w * (std::f32::consts::PI * p).sin();
+                let ry = if entering {
+                    if p < 0.5 {
+                        return Node::Empty;
+                    }
+                    -90.0 + 180.0 * (p - 0.5)
+                } else {
+                    if p >= 0.5 {
+                        return Node::Empty;
+                    }
+                    180.0 * p
+                };
+                node.transform_3d(Rotate3d { rx: 0.0, ry, cx, cy, perspective: 1.4 * w, tz })
+            }
+            Presentation::Cube(d) => {
+                let persp = 1.6 * w.max(h);
+                let tz = -0.2 * w.max(h) * (std::f32::consts::PI * p).sin();
+                // (rx, ry, pivot, geser): sisi yang keluar berengsel di tepi yang
+                // bersentuhan dengan sisi yang masuk.
+                let q = 1.0 - p;
+                let (rx, ry, px, py, dx, dy) = match (d, entering) {
+                    (Direction::FromRight, false) => (0.0, -90.0 * p, w, cy, -w * p, 0.0),
+                    (Direction::FromRight, true) => (0.0, 90.0 * q, 0.0, cy, w * q, 0.0),
+                    (Direction::FromLeft, false) => (0.0, 90.0 * p, 0.0, cy, w * p, 0.0),
+                    (Direction::FromLeft, true) => (0.0, -90.0 * q, w, cy, -w * q, 0.0),
+                    (Direction::FromBottom, false) => (90.0 * p, 0.0, cx, h, 0.0, -h * p),
+                    (Direction::FromBottom, true) => (-90.0 * q, 0.0, cx, 0.0, 0.0, h * q),
+                    (Direction::FromTop, false) => (-90.0 * p, 0.0, cx, 0.0, 0.0, h * p),
+                    (Direction::FromTop, true) => (90.0 * q, 0.0, cx, h, 0.0, -h * q),
+                };
+                node.transform_3d(Rotate3d { rx, ry, cx: px, cy: py, perspective: persp, tz }).translate(dx, dy)
             }
             Presentation::Custom(f) => f(node, p, entering, ctx),
         }
@@ -294,6 +327,28 @@ mod tests {
         assert_eq!(p.pixel(90, 25).unwrap().red(), 255, "kanan masih merah");
         let p = render(&n, 45);
         assert_eq!(p.pixel(90, 25).unwrap().blue(), 255);
+    }
+
+    #[test]
+    fn flip_is_perspective_not_flat() {
+        let n = TransitionSeries::new().then(40, red).transition_with(Presentation::flip(), 10, Easing::Linear).then(30, blue).build();
+        // p = 0,3 → scene lama berputar ~54°: tepi kanan menjauh → lebih pendek dari tepi kiri.
+        let p = render(&n, 33);
+        let col_h = |x: u32| (0..50).filter(|&y| p.pixel(x, y).unwrap().alpha() > 128).count();
+        let (left, right) = (col_h(36), col_h(62));
+        assert!(left > right, "perspektif: kiri {left} harus lebih tinggi dari kanan {right}");
+        assert!(right > 0);
+        // p = 0,8 → scene baru (biru) terlihat.
+        let p = render(&n, 38);
+        assert_eq!(p.pixel(50, 25).unwrap().blue(), 255);
+    }
+
+    #[test]
+    fn cube_shows_both_faces() {
+        let n = TransitionSeries::new().then(40, red).transition_with(Presentation::cube(Direction::FromRight), 10, Easing::Linear).then(30, blue).build();
+        let p = render(&n, 35);
+        assert!(p.pixel(15, 25).unwrap().red() > 200, "sisi lama di kiri");
+        assert!(p.pixel(85, 25).unwrap().blue() > 200, "sisi baru di kanan");
     }
 
     #[test]

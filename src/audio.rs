@@ -23,8 +23,6 @@ pub struct Audio {
     pub looped: bool,
     /// Kurva volume per frame (dikalikan dengan `volume` dan fade).
     pub volume_fn: Option<VolumeFn>,
-    /// Geseran frame untuk `volume_fn` (dipakai saat render parsial).
-    pub(crate) volume_offset: i64,
 }
 
 impl std::fmt::Debug for Audio {
@@ -55,7 +53,6 @@ impl Audio {
             fade_out: 0.0,
             looped: false,
             volume_fn: None,
-            volume_offset: 0,
         }
     }
 
@@ -74,7 +71,7 @@ impl Audio {
 
     /// Volume akhir di frame klip `local` (tanpa fade).
     pub fn volume_at(&self, local: i64) -> f32 {
-        self.volume * self.volume_fn.as_ref().map_or(1.0, |f| f(local + self.volume_offset).max(0.0))
+        self.volume * self.volume_fn.as_ref().map_or(1.0, |f| f(local).max(0.0))
     }
 
     /// Akhir klip yang benar-benar terdengar: dipotong ke panjang file (kecuali `looped`).
@@ -166,7 +163,8 @@ fn write_volume_cmds(a: &Audio, label: &str, frames: i64, fps: f32, path: &std::
 /// Input video diasumsikan index 0; audio mulai index 1.
 /// Mengembalikan juga file sementara yang harus dihapus setelah render.
 /// Jika `with_base`, input 0 adalah trek senyap yang ikut dicampur (untuk ekspor audio saja).
-pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_base: bool) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
+/// `cut` (detik) memotong awal hasil campuran (untuk render sebagian frame).
+pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_base: bool, cut: f32) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
     let mut temps = Vec::new();
     let mut inputs = Vec::new();
     let mut filters = Vec::new();
@@ -216,6 +214,11 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_b
         return (inputs, None, temps);
     }
     let count = n + with_base as usize;
-    filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[aout]"));
+    if cut > 0.0 {
+        filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[mix]"));
+        filters.push(format!("[mix]atrim=start={cut:.6},asetpts=PTS-STARTPTS[aout]"));
+    } else {
+        filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[aout]"));
+    }
     (inputs, Some(filters.join(";")), temps)
 }

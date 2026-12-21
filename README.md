@@ -54,8 +54,11 @@ Contoh `showcase` membuat sendiri aset demo (video uji & musik) di `out/assets/`
 | `.mov` | ProRes 422 HQ; **ProRes 4444** bila latar transparan (`--codec prores4444`) | ✔ |
 | `.webm` | VP9 (`--codec vp8` juga bisa) | ✔ |
 | `.gif` | palet optimal | ✔ (1-bit) |
-| `folder/`, `x.png`, `x-%04d.png` | deretan PNG (nama = nomor frame) | ✔ |
+| `folder/`, `x.png`, `x-%04d.png` | deretan PNG (nama = nomor frame) + `audio.wav` di folder yang sama (`--no-audio` untuk mematikan) | ✔ |
 | `.mp3`, `.m4a`, `.wav` | audio saja (campuran semua track) | – |
+
+Render sebagian (`--frames A-B`) menghasilkan audio yang identik sampel-per-sampel dengan potongan
+render penuh: audio dicampur dengan timing asli komposisi (fade & `volume_fn` utuh), baru dipotong.
 
 Video transparan: `Composition::new(..).background(Color::TRANSPARENT)` lalu render ke `.mov`,
 `.webm`, atau PNG. Contoh: `render Overlay out/overlay.mov` (lower third untuk editor video).
@@ -146,12 +149,19 @@ menambahkan fallback berjangkauan luas (DejaVu/Noto) bila ada.
 ```rust
 let s = TransitionSeries::new()
     .then(80, scene_a)
-    .transition(Presentation::slide_from_right(), 20)        // fade, slide, wipe, clock_wipe,
-    .then(80, scene_b)                                       // iris, zoom, flip, custom
+    .transition(Presentation::slide_from_right(), 20)        // fade, slide, wipe, clock_wipe, iris,
+    .then(80, scene_b)                                       // zoom, flip (3D), cube (3D), custom
     .transition_with(Presentation::wipe(Direction::FromLeft), 15, Easing::Linear)
     .then(60, scene_c);
 let total = s.total();  // 80 + 80 + 60 − 20 − 15 (transisi tumpang-tindih seperti Remotion)
 ```
+
+## 3D
+`.rotate_3d(rx, ry, cx, cy)`, `.rotate_x_3d(..)`, `.rotate_y_3d(..)` memutar node dengan perspektif
+sungguhan (seperti CSS `perspective(1000px) rotateX() rotateY()`); `.transform_3d(Rotate3d { .. })`
+untuk mengatur jarak perspektif dan geser Z. Node dirender datar ke layer lalu dipetakan ke segi empat
+hasil proyeksi (homografi + sampling bilinear), jadi teks, video, dan efek ikut miring dengan benar.
+Transisi `flip` dan `cube(arah)` memakai mesin ini.
 
 ## Keacakan & noise
 `random(seed)` deterministik (hasil sama di setiap frame, thread, dan mesin). Seed bisa string, angka,
@@ -184,7 +194,7 @@ src/anim.rs     interpolate, Easing, spring
 src/node.rs     pohon scene + builder API
 src/font.rs     shaping (rustybuzz) + bidi + fallback → path vektor
 src/render.rs   rasterisasi (tiny-skia)
-src/effects.rs  blur gaussian, bayangan, matriks warna
+src/effects.rs  blur gaussian, bayangan, matriks warna, proyeksi 3D + warp
 src/transitions.rs TransitionSeries + presentasi
 src/random.rs   random(seed), noise2d/noise3d
 src/audio_viz.rs decode audio, FFT spektrum, waveform, RMS

@@ -16,6 +16,8 @@ pub enum Effect {
     ColorMatrix(ColorMatrix),
     /// Komposit subtree ke latar dengan blend mode (multiply, screen, overlay, ...).
     Blend(tiny_skia::BlendMode),
+    /// Rotasi 3D dengan perspektif (CSS `rotateX/rotateY` + `perspective`).
+    Rotate3d(Rotate3d),
 }
 
 /// Matriks warna 4×5 (definisi sama dengan CSS Filter Effects).
@@ -295,5 +297,168 @@ mod more_tests {
         let diff: u64 = a.data().iter().zip(b.data()).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64).sum();
         let avg = diff as f64 / a.data().len() as f64;
         assert!(avg < 3.0, "selisih rata-rata {avg}");
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Transformasi 3D dengan perspektif (seperti CSS `perspective()` + `rotateX/Y()`)
+// ----------------------------------------------------------------------------
+
+/// Rotasi 3D sebuah layer di sekitar titik asal, dilihat dengan perspektif.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rotate3d {
+    /// Rotasi sumbu X (derajat): atas menjauh untuk nilai positif.
+    pub rx: f32,
+    /// Rotasi sumbu Y (derajat): kanan menjauh untuk nilai positif.
+    pub ry: f32,
+    /// Titik asal (pusat rotasi) di koordinat lokal.
+    pub cx: f32,
+    pub cy: f32,
+    /// Jarak pandang (px), seperti CSS `perspective`. Lebih kecil = lebih dramatis.
+    pub perspective: f32,
+    /// Geser sepanjang sumbu Z setelah rotasi (negatif = menjauh).
+    pub tz: f32,
+}
+
+impl Rotate3d {
+    /// Proyeksikan titik (x, y, z=0) — koordinat sudah relatif ke kanvas.
+    pub fn project(&self, x: f32, y: f32, cx: f32, cy: f32, persp: f32) -> Option<(f32, f32)> {
+        let (sy, cyr) = self.ry.to_radians().sin_cos();
+        let (sx, cxr) = self.rx.to_radians().sin_cos();
+        let (px, py) = (x - cx, y - cy);
+        // rotateY lalu rotateX (z positif = mendekati penonton).
+        let x1 = px * cyr;
+        let z1 = -px * sy;
+        let y2 = py * cxr - z1 * sx;
+        let z2 = py * sx + z1 * cxr + self.tz;
+        let d = persp - z2;
+        if d <= 1.0 {
+            return None; // di belakang kamera
+        }
+        let s = persp / d;
+        Some((cx + x1 * s, cy + y2 * s))
+    }
+}
+
+/// Homografi 3×3 yang memetakan `from[i]` → `to[i]` (4 titik).
+pub fn homography(from: [(f32, f32); 4], to: [(f32, f32); 4]) -> Option<[f64; 9]> {
+    let mut a = [[0f64; 9]; 8];
+    for i in 0..4 {
+        let (x, y) = (from[i].0 as f64, from[i].1 as f64);
+        let (u, v) = (to[i].0 as f64, to[i].1 as f64);
+        a[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
+        a[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
+    }
+    // Eliminasi Gauss dengan pivot parsial.
+    for c in 0..8 {
+        let p = (c..8).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap())?;
+        if a[p][c].abs() < 1e-12 {
+            return None;
+        }
+        a.swap(c, p);
+        for r in 0..8 {
+            if r != c {
+                let f = a[r][c] / a[c][c];
+                for k in c..9 {
+                    a[r][k] -= f * a[c][k];
+                }
+            }
+        }
+    }
+    let h: Vec<f64> = (0..8).map(|i| a[i][8] / a[i][i]).collect();
+    Some([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1.0])
+}
+
+fn apply_h(h: &[f64; 9], x: f64, y: f64) -> Option<(f64, f64)> {
+    let w = h[6] * x + h[7] * y + h[8];
+    if w.abs() < 1e-9 {
+        return None;
+    }
+    Some(((h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w))
+}
+
+/// Gambar `src` (area `rect` = (x, y, w, h) di dalam src) ke `dst` sehingga sudut-sudutnya
+/// jatuh di `quad` (urutan: kiri-atas, kanan-atas, kanan-bawah, kiri-bawah).
+/// Sampling bilinear, src-over, baris diproses paralel.
+pub fn warp_quad(dst: &mut Pixmap, src: &Pixmap, rect: (f32, f32, f32, f32), quad: [(f32, f32); 4]) {
+    let (rx, ry, rw, rh) = rect;
+    let corners = [(rx, ry), (rx + rw, ry), (rx + rw, ry + rh), (rx, ry + rh)];
+    let Some(inv) = homography(quad, corners) else { return };
+    let (dw, dh) = (dst.width() as i64, dst.height() as i64);
+    let minx = quad.iter().map(|p| p.0).fold(f32::MAX, f32::min).floor().max(0.0) as i64;
+    let maxx = (quad.iter().map(|p| p.0).fold(f32::MIN, f32::max).ceil() as i64).min(dw);
+    let miny = quad.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor().max(0.0) as i64;
+    let maxy = (quad.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil() as i64).min(dh);
+    if minx >= maxx || miny >= maxy {
+        return;
+    }
+    let (sw, sh) = (src.width() as i64, src.height() as i64);
+    let sdata = src.data();
+    let sample = |x: i64, y: i64| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= sw || y >= sh || (x as f32) < rx.floor() || (y as f32) < ry.floor() || (x as f32) >= (rx + rw).ceil() || (y as f32) >= (ry + rh).ceil() {
+            return [0.0; 4];
+        }
+        let i = ((y * sw + x) * 4) as usize;
+        [sdata[i] as f32, sdata[i + 1] as f32, sdata[i + 2] as f32, sdata[i + 3] as f32]
+    };
+    let row = (dw * 4) as usize;
+    dst.data_mut()
+        .par_chunks_mut(row)
+        .enumerate()
+        .skip(miny as usize)
+        .take((maxy - miny) as usize)
+        .for_each(|(y, line)| {
+            for x in minx..maxx {
+                let Some((u, v)) = apply_h(&inv, x as f64 + 0.5, y as f64 + 0.5) else { continue };
+                let (u, v) = (u as f32 - 0.5, v as f32 - 0.5);
+                if u < rx - 1.0 || v < ry - 1.0 || u > rx + rw || v > ry + rh {
+                    continue;
+                }
+                let (x0, y0) = (u.floor() as i64, v.floor() as i64);
+                let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+                let (a, b, c, d) = (sample(x0, y0), sample(x0 + 1, y0), sample(x0, y0 + 1), sample(x0 + 1, y0 + 1));
+                let mut px = [0f32; 4];
+                for k in 0..4 {
+                    px[k] = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy;
+                }
+                if px[3] <= 0.0 {
+                    continue;
+                }
+                let o = (x * 4) as usize;
+                let inv_a = 1.0 - px[3] / 255.0;
+                for k in 0..4 {
+                    line[o + k] = (px[k] + line[o + k] as f32 * inv_a).round().min(255.0) as u8;
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod persp_tests {
+    use super::*;
+
+    #[test]
+    fn homography_maps_corners() {
+        let from = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let to = [(2.0, 1.0), (12.0, 3.0), (11.0, 14.0), (1.0, 9.0)];
+        let h = homography(from, to).unwrap();
+        for i in 0..4 {
+            let (x, y) = apply_h(&h, from[i].0 as f64, from[i].1 as f64).unwrap();
+            assert!((x as f32 - to[i].0).abs() < 1e-3 && (y as f32 - to[i].1).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn rotate_y_foreshortens_with_perspective() {
+        let r = Rotate3d { rx: 0.0, ry: 60.0, cx: 0.0, cy: 0.0, perspective: 800.0, tz: 0.0 };
+        // Tepi kanan menjauh (lebih kecil), tepi kiri mendekat (lebih besar).
+        let (_, ytr) = r.project(150.0, -100.0, 100.0, 100.0, 800.0).unwrap();
+        let (_, ytl) = r.project(50.0, -100.0, 100.0, 100.0, 800.0).unwrap();
+        assert!(ytr > ytl, "tepi kanan harus lebih pendek: {ytr} vs {ytl}");
+        let (x, _) = r.project(150.0, 100.0, 100.0, 100.0, 800.0).unwrap();
+        assert!(x < 150.0 && x > 100.0);
+        // 0° = identitas.
+        let id = Rotate3d { ry: 0.0, ..r };
+        assert_eq!(id.project(37.0, 12.0, 100.0, 100.0, 800.0), Some((37.0, 12.0)));
     }
 }

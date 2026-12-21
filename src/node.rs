@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use tiny_skia::{Pixmap, Transform};
 
-use crate::effects::{ColorMatrix, Effect};
+use crate::effects::{ColorMatrix, Effect, Rotate3d};
 use crate::font::Font;
 use crate::video::Video;
 use crate::Ctx;
@@ -497,6 +497,28 @@ impl Node {
     /// CSS `mix-blend-mode` (multiply, screen, overlay, difference, ...).
     pub fn blend(self, mode: tiny_skia::BlendMode) -> Node {
         Node::Effect { child: Box::new(self), effect: Effect::Blend(mode) }
+    }
+
+    // --- 3D ---
+    /// Rotasi 3D dengan perspektif 1000px di sekitar (cx, cy), seperti
+    /// CSS `perspective(1000px) rotateX(rx) rotateY(ry)`.
+    pub fn rotate_3d(self, rx: f32, ry: f32, cx: f32, cy: f32) -> Node {
+        self.transform_3d(Rotate3d { rx, ry, cx, cy, perspective: 1000.0, tz: 0.0 })
+    }
+    /// Putar mengelilingi sumbu Y (seperti kartu yang dibalik ke samping).
+    pub fn rotate_y_3d(self, deg: f32, cx: f32, cy: f32) -> Node {
+        self.rotate_3d(0.0, deg, cx, cy)
+    }
+    /// Putar mengelilingi sumbu X (seperti papan yang dijatuhkan ke belakang).
+    pub fn rotate_x_3d(self, deg: f32, cx: f32, cy: f32) -> Node {
+        self.rotate_3d(deg, 0.0, cx, cy)
+    }
+    /// Transformasi 3D lengkap (perspektif & geser Z bisa diatur).
+    pub fn transform_3d(self, r: Rotate3d) -> Node {
+        if r.rx == 0.0 && r.ry == 0.0 && r.tz == 0.0 {
+            return self;
+        }
+        Node::Effect { child: Box::new(self), effect: Effect::Rotate3d(r) }
     }
 
     /// Pendaran (shadow tanpa offset).

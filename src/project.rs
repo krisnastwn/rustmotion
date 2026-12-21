@@ -124,28 +124,17 @@ impl Composition {
         let mut args: Vec<String> = ["-y", "-loglevel", "error"].map(String::from).to_vec();
         if audio_only {
             // Trek senyap sepanjang komposisi sebagai dasar campuran.
-            args.extend(["-f", "lavfi", "-t", &format!("{secs:.4}"), "-i", "anullsrc=r=44100:cl=stereo"].map(String::from));
+            let full = self.duration as f32 / self.fps;
+            args.extend(["-f", "lavfi", "-t", &format!("{full:.4}"), "-i", "anullsrc=r=44100:cl=stereo"].map(String::from));
         } else {
             args.extend(["-f", "rawvideo", "-pix_fmt", "rgba"].map(String::from));
             args.extend(["-s".into(), format!("{}x{}", self.width, self.height), "-r".into(), format!("{}", self.fps), "-i".into(), "-".into()]);
         }
         let mut temp_files = Vec::new();
         if codec.has_audio() && (audio_only || !self.audio.is_empty()) {
-            // Geser track ke rentang yang dirender agar tetap sinkron.
-            let shifted: Vec<Audio> = self
-                .audio
-                .iter()
-                .cloned()
-                .map(|mut a| {
-                    let cut = (start - a.from).max(0);
-                    a.trim_start += cut as f32 / self.fps;
-                    a.duration = Some(a.end(self.duration) - a.from - cut);
-                    a.from = (a.from - start).max(0);
-                    a.volume_offset += cut;
-                    a
-                })
-                .collect();
-            let (inputs, filter, temps) = audio::ffmpeg_args(&shifted, self.fps, frames_total, audio_only);
+            // Campur dengan timing asli komposisi (fade, volume_fn tetap utuh), lalu potong
+            // hasil campurannya ke rentang yang dirender — identik dengan potongan render penuh.
+            let (inputs, filter, temps) = audio::ffmpeg_args(&self.audio, self.fps, self.duration, audio_only, start as f32 / self.fps);
             temp_files = temps;
             if let Some(filter) = filter {
                 args.extend(inputs);
@@ -258,6 +247,16 @@ impl Composition {
         }
         if !opts.quiet {
             eprintln!();
+        }
+        // Deretan PNG tidak bisa membawa audio: tulis audio.wav di folder yang sama
+        // (durasi & awalnya sama dengan rentang frame yang dirender).
+        if !self.audio.is_empty() && opts.sequence_audio {
+            let dir = Path::new(&format_frame(&pattern, 0)).parent().map(Path::to_path_buf).unwrap_or_default();
+            let wav = dir.join("audio.wav");
+            self.render_video(&RenderOptions { output: wav.clone(), codec: Some(Codec::Wav), quiet: true, ..opts.clone() })?;
+            if !opts.quiet {
+                eprintln!("  + audio: {}", wav.display());
+            }
         }
         Ok(())
     }
@@ -409,13 +408,15 @@ pub struct RenderOptions {
     pub concurrency: Option<usize>,
     /// Paksa codec tertentu; `None` = tebak dari ekstensi output.
     pub codec: Option<Codec>,
+    /// Untuk deretan PNG: tulis juga `audio.wav` di folder yang sama (default: ya).
+    pub sequence_audio: bool,
     pub ffmpeg: String,
     pub quiet: bool,
 }
 
 impl RenderOptions {
     pub fn new(output: impl Into<PathBuf>) -> Self {
-        Self { output: output.into(), frames: None, props: HashMap::new(), concurrency: None, codec: None, ffmpeg: "ffmpeg".into(), quiet: false }
+        Self { output: output.into(), frames: None, props: HashMap::new(), concurrency: None, codec: None, sequence_audio: true, ffmpeg: "ffmpeg".into(), quiet: false }
     }
 }
 
@@ -432,6 +433,7 @@ Pemakaian:
          output: .mp4 .mkv (H.264) · .mov (ProRes; 4444+alpha jika latar transparan) · .webm (VP9)
                  .gif · folder/ atau x-%05d.png (deretan PNG) · .mp3 .m4a .wav (audio saja)
          codec : h264 h265 prores prores4444 vp8 vp9 gif png mp3 aac wav
+         PNG   : audio ditulis ke <folder>/audio.wav (matikan dengan --no-audio)
   <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
   <bin> all    [folder]            render semua komposisi ke folder (default: out/)
   <bin> studio [--port 3000] [--no-watch] [--build \"cargo build ...\"]
@@ -467,6 +469,7 @@ impl Project {
         let mut frame = 0i64;
         let mut concurrency = None;
         let mut codec = None;
+        let mut sequence_audio = true;
         let mut port = 3000u16;
         let mut watch = true;
         let mut build_cmd: Option<String> = None;
@@ -490,6 +493,7 @@ impl Project {
                     codec = Some(Codec::from_name(&c).ok_or_else(|| format!("codec tidak dikenal: {c}"))?);
                 }
                 "--no-watch" => watch = false,
+                "--no-audio" => sequence_audio = false,
                 "--build" => build_cmd = Some(val(a)?),
                 "--port" => port = val(a)?.parse().map_err(|_| "--port bukan angka")?,
                 "--concurrency" => concurrency = Some(val(a)?.parse().map_err(|_| "--concurrency bukan angka")?),
@@ -520,7 +524,7 @@ impl Project {
                 let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}.mp4", c.id));
                 ensure_parent(&out)?;
                 let t0 = Instant::now();
-                c.render_video(&RenderOptions { frames, props, concurrency, codec, ..RenderOptions::new(&out) })?;
+                c.render_video(&RenderOptions { frames, props, concurrency, codec, sequence_audio, ..RenderOptions::new(&out) })?;
                 println!("✔ {out} ({:.1}s)", t0.elapsed().as_secs_f32());
                 Ok(())
             }
