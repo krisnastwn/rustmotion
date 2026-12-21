@@ -1,0 +1,348 @@
+//! Pohon scene: node yang dikembalikan oleh komponen setiap frame.
+
+use std::sync::Arc;
+use tiny_skia::{Pixmap, Transform};
+
+use crate::font::Font;
+use crate::Ctx;
+
+/// Warna RGBA 8-bit (tidak premultiplied).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const WHITE: Color = Color::rgb(255, 255, 255);
+    pub const BLACK: Color = Color::rgb(0, 0, 0);
+    pub const TRANSPARENT: Color = Color::rgba(0, 0, 0, 0);
+
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Parse `#rgb`, `#rrggbb`, atau `#rrggbbaa`. Panik jika formatnya salah.
+    pub fn hex(s: &str) -> Self {
+        let h = s.trim_start_matches('#');
+        let d = |i: usize, n: usize| u8::from_str_radix(&h[i..i + n], 16).unwrap_or_else(|_| panic!("warna hex tidak valid: {s}"));
+        match h.len() {
+            3 => Self::rgb(d(0, 1) * 17, d(1, 1) * 17, d(2, 1) * 17),
+            6 => Self::rgb(d(0, 2), d(2, 2), d(4, 2)),
+            8 => Self::rgba(d(0, 2), d(2, 2), d(4, 2), d(6, 2)),
+            _ => panic!("warna hex tidak valid: {s}"),
+        }
+    }
+
+    /// Kalikan alpha dengan `f` (0..=1).
+    pub fn with_alpha(self, f: f32) -> Self {
+        Self { a: (self.a as f32 * f.clamp(0.0, 1.0)).round() as u8, ..self }
+    }
+
+    /// Campur dua warna.
+    pub fn mix(self, other: Color, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let l = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+        Self::rgba(l(self.r, other.r), l(self.g, other.g), l(self.b, other.b), l(self.a, other.a))
+    }
+}
+
+/// Cara mewarnai bentuk/teks.
+#[derive(Clone, Debug)]
+pub enum Paint {
+    Solid(Color),
+    Linear { start: (f32, f32), end: (f32, f32), stops: Vec<(f32, Color)> },
+    Radial { center: (f32, f32), radius: f32, stops: Vec<(f32, Color)> },
+}
+
+impl From<Color> for Paint {
+    fn from(c: Color) -> Self {
+        Paint::Solid(c)
+    }
+}
+
+impl Paint {
+    pub fn linear(start: (f32, f32), end: (f32, f32), stops: &[(f32, Color)]) -> Self {
+        Paint::Linear { start, end, stops: stops.to_vec() }
+    }
+    pub fn radial(center: (f32, f32), radius: f32, stops: &[(f32, Color)]) -> Self {
+        Paint::Radial { center, radius, stops: stops.to_vec() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+/// Komponen = fungsi murni dari konteks frame ke pohon node.
+pub type Component = Arc<dyn Fn(&Ctx) -> Node + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub enum Shape {
+    Rect { x: f32, y: f32, w: f32, h: f32, radius: f32 },
+    Circle { cx: f32, cy: f32, r: f32 },
+    Line { x1: f32, y1: f32, x2: f32, y2: f32 },
+    Polygon(Vec<(f32, f32)>),
+    /// Busur lingkaran, sudut dalam derajat (0 = arah jam 3, searah jarum jam).
+    Arc { cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32 },
+    Path(tiny_skia::Path),
+}
+
+#[derive(Clone)]
+pub struct TextNode {
+    pub text: String,
+    pub font: Font,
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+    pub paint: Paint,
+    pub align: Align,
+    pub line_height: f32,
+    pub letter_spacing: f32,
+    /// Tampilkan hanya N karakter pertama (efek mesin ketik).
+    pub max_chars: Option<usize>,
+}
+
+#[derive(Clone, Default)]
+pub enum Node {
+    #[default]
+    Empty,
+    Group { children: Vec<Node>, transform: Transform, opacity: f32 },
+    Shape { shape: Shape, fill: Option<Paint>, stroke: Option<(Paint, f32)> },
+    Text(TextNode),
+    Image { pixmap: Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32 },
+    /// Render `component` hanya di rentang `[from, from + duration)`;
+    /// frame di dalamnya dimulai dari 0 (seperti `<Sequence>` di Remotion).
+    Sequence { from: i64, duration: Option<i64>, component: Component },
+}
+
+// ----------------------------------------------------------------------------
+// Konstruktor
+// ----------------------------------------------------------------------------
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Node {
+    Node::Shape { shape: Shape::Rect { x, y, w, h, radius: 0.0 }, fill: Some(Color::WHITE.into()), stroke: None }
+}
+
+pub fn circle(cx: f32, cy: f32, r: f32) -> Node {
+    Node::Shape { shape: Shape::Circle { cx, cy, r }, fill: Some(Color::WHITE.into()), stroke: None }
+}
+
+/// Garis; default stroke putih 2px.
+pub fn line(x1: f32, y1: f32, x2: f32, y2: f32) -> Node {
+    Node::Shape { shape: Shape::Line { x1, y1, x2, y2 }, fill: None, stroke: Some((Color::WHITE.into(), 2.0)) }
+}
+
+pub fn polygon(points: &[(f32, f32)]) -> Node {
+    Node::Shape { shape: Shape::Polygon(points.to_vec()), fill: Some(Color::WHITE.into()), stroke: None }
+}
+
+/// Busur (cocok untuk progress ring); default stroke putih 4px.
+pub fn arc(cx: f32, cy: f32, r: f32, start_deg: f32, sweep_deg: f32) -> Node {
+    Node::Shape { shape: Shape::Arc { cx, cy, r, start_deg, sweep_deg }, fill: None, stroke: Some((Color::WHITE.into(), 4.0)) }
+}
+
+pub fn path(p: tiny_skia::Path) -> Node {
+    Node::Shape { shape: Shape::Path(p), fill: Some(Color::WHITE.into()), stroke: None }
+}
+
+/// Teks; posisi default (0,0), ukuran 48, putih.
+pub fn text(s: impl Into<String>, font: &Font) -> Node {
+    Node::Text(TextNode {
+        text: s.into(),
+        font: font.clone(),
+        x: 0.0,
+        y: 0.0,
+        size: 48.0,
+        paint: Color::WHITE.into(),
+        align: Align::Left,
+        line_height: 1.2,
+        letter_spacing: 0.0,
+        max_chars: None,
+    })
+}
+
+pub fn image(pixmap: &Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) -> Node {
+    Node::Image { pixmap: pixmap.clone(), x, y, w, h }
+}
+
+/// Muat PNG dari disk untuk dipakai dengan [`image`].
+pub fn load_png(path: impl AsRef<std::path::Path>) -> Result<Arc<Pixmap>, String> {
+    let p = path.as_ref();
+    Pixmap::load_png(p).map(Arc::new).map_err(|e| format!("gagal memuat {}: {e}", p.display()))
+}
+
+pub fn group(children: impl IntoIterator<Item = Node>) -> Node {
+    Node::Group { children: children.into_iter().collect(), transform: Transform::identity(), opacity: 1.0 }
+}
+
+/// Persegi panjang seukuran kanvas (seperti `<AbsoluteFill>`).
+pub fn fill_frame(ctx: &Ctx, paint: impl Into<Paint>) -> Node {
+    rect(0.0, 0.0, ctx.width as f32, ctx.height as f32).fill(paint)
+}
+
+/// `<Sequence from={from} durationInFrames={duration}>`
+pub fn sequence(from: i64, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
+    Node::Sequence { from, duration: Some(duration), component: Arc::new(f) }
+}
+
+/// Sequence tanpa batas akhir.
+pub fn sequence_from(from: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
+    Node::Sequence { from, duration: None, component: Arc::new(f) }
+}
+
+/// Builder untuk `<Series>`: sequence yang diputar berurutan.
+#[derive(Default)]
+pub struct Series {
+    cursor: i64,
+    items: Vec<Node>,
+}
+
+impl Series {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Tambah segmen berdurasi `duration` frame.
+    pub fn then(mut self, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
+        self.items.push(sequence(self.cursor, duration, f));
+        self.cursor += duration;
+        self
+    }
+    /// Geser segmen berikutnya (negatif = overlap untuk transisi).
+    pub fn offset(mut self, frames: i64) -> Self {
+        self.cursor += frames;
+        self
+    }
+    pub fn total(&self) -> i64 {
+        self.cursor
+    }
+    pub fn build(self) -> Node {
+        group(self.items)
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Modifier (builder chaining)
+// ----------------------------------------------------------------------------
+
+impl Node {
+    fn wrap(self, transform: Transform, opacity: f32) -> Node {
+        Node::Group { children: vec![self], transform, opacity }
+    }
+
+    /// Isi bentuk atau warna teks.
+    pub fn fill(mut self, paint: impl Into<Paint>) -> Node {
+        match &mut self {
+            Node::Shape { fill, .. } => *fill = Some(paint.into()),
+            Node::Text(t) => t.paint = paint.into(),
+            _ => {}
+        }
+        self
+    }
+
+    pub fn no_fill(mut self) -> Node {
+        if let Node::Shape { fill, .. } = &mut self {
+            *fill = None;
+        }
+        self
+    }
+
+    pub fn stroke(mut self, paint: impl Into<Paint>, width: f32) -> Node {
+        if let Node::Shape { stroke, .. } = &mut self {
+            *stroke = Some((paint.into(), width));
+        }
+        self
+    }
+
+    /// Sudut membulat untuk `rect`.
+    pub fn radius(mut self, r: f32) -> Node {
+        if let Node::Shape { shape: Shape::Rect { radius, .. }, .. } = &mut self {
+            *radius = r;
+        }
+        self
+    }
+
+    // --- teks ---
+    pub fn at(mut self, x: f32, y: f32) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.x = x;
+            t.y = y;
+        }
+        self
+    }
+    pub fn size(mut self, s: f32) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.size = s;
+        }
+        self
+    }
+    pub fn align(mut self, a: Align) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.align = a;
+        }
+        self
+    }
+    pub fn line_height(mut self, lh: f32) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.line_height = lh;
+        }
+        self
+    }
+    pub fn letter_spacing(mut self, ls: f32) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.letter_spacing = ls;
+        }
+        self
+    }
+    /// Efek mesin ketik: tampilkan hanya `n` karakter pertama.
+    pub fn max_chars(mut self, n: usize) -> Node {
+        if let Node::Text(t) = &mut self {
+            t.max_chars = Some(n);
+        }
+        self
+    }
+
+    // --- transform & opacity (diterapkan sesuai urutan pemanggilan) ---
+    pub fn translate(self, dx: f32, dy: f32) -> Node {
+        self.wrap(Transform::from_translate(dx, dy), 1.0)
+    }
+    /// Skala relatif terhadap titik (cx, cy).
+    pub fn scale_at(self, s: f32, cx: f32, cy: f32) -> Node {
+        self.scale_xy_at(s, s, cx, cy)
+    }
+    pub fn scale_xy_at(self, sx: f32, sy: f32, cx: f32, cy: f32) -> Node {
+        let t = Transform::from_translate(cx, cy).pre_scale(sx, sy).pre_translate(-cx, -cy);
+        self.wrap(t, 1.0)
+    }
+    /// Rotasi (derajat, searah jarum jam) terhadap titik (cx, cy).
+    pub fn rotate_at(self, deg: f32, cx: f32, cy: f32) -> Node {
+        self.wrap(Transform::from_rotate_at(deg, cx, cy), 1.0)
+    }
+    pub fn transform(self, t: Transform) -> Node {
+        self.wrap(t, 1.0)
+    }
+    pub fn opacity(self, o: f32) -> Node {
+        self.wrap(Transform::identity(), o.clamp(0.0, 1.0))
+    }
+}
+
+impl<const N: usize> From<[Node; N]> for Node {
+    fn from(v: [Node; N]) -> Self {
+        group(v)
+    }
+}
+
+impl From<Vec<Node>> for Node {
+    fn from(v: Vec<Node>) -> Self {
+        group(v)
+    }
+}

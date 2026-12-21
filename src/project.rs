@@ -1,0 +1,297 @@
+//! Komposisi, render video via ffmpeg, dan CLI.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::Instant;
+
+use rayon::prelude::*;
+use tiny_skia::{Pixmap, Transform};
+
+use crate::node::{Color, Component, Node};
+use crate::render::draw;
+use crate::Ctx;
+
+/// Satu video yang bisa dirender (seperti `<Composition>` di Remotion).
+#[derive(Clone)]
+pub struct Composition {
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub duration: i64,
+    pub background: Color,
+    pub default_props: HashMap<String, String>,
+    pub component: Component,
+}
+
+impl Composition {
+    pub fn new(
+        id: impl Into<String>,
+        width: u32,
+        height: u32,
+        fps: f32,
+        duration_in_frames: i64,
+        component: impl Fn(&Ctx) -> Node + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            width,
+            height,
+            fps,
+            duration: duration_in_frames,
+            background: Color::BLACK,
+            default_props: HashMap::new(),
+            component: Arc::new(component),
+        }
+    }
+
+    pub fn background(mut self, c: Color) -> Self {
+        self.background = c;
+        self
+    }
+
+    /// Nilai default untuk `ctx.prop(...)`; bisa ditimpa via `--prop key=value`.
+    pub fn prop(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.default_props.insert(key.into(), value.into());
+        self
+    }
+
+    fn ctx(&self, frame: i64, props: &Arc<HashMap<String, String>>) -> Ctx {
+        Ctx { frame, fps: self.fps, width: self.width, height: self.height, duration: self.duration, props: props.clone() }
+    }
+
+    fn merged_props(&self, overrides: &HashMap<String, String>) -> Arc<HashMap<String, String>> {
+        let mut p = self.default_props.clone();
+        p.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        Arc::new(p)
+    }
+
+    fn render_with(&self, frame: i64, props: &Arc<HashMap<String, String>>) -> Pixmap {
+        let mut pm = Pixmap::new(self.width, self.height).expect("ukuran kanvas tidak valid");
+        let bg = self.background;
+        pm.fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a));
+        let ctx = self.ctx(frame, props);
+        let node = (self.component)(&ctx);
+        draw(&node, &mut pm, Transform::identity(), 1.0, &ctx);
+        pm
+    }
+
+    /// Render satu frame jadi `Pixmap` (RGBA premultiplied).
+    pub fn render_frame(&self, frame: i64, props: &HashMap<String, String>) -> Pixmap {
+        self.render_with(frame, &self.merged_props(props))
+    }
+
+    /// Simpan satu frame sebagai PNG.
+    pub fn render_still(&self, frame: i64, props: &HashMap<String, String>, out: &Path) -> Result<(), String> {
+        self.render_frame(frame, props).save_png(out).map_err(|e| e.to_string())
+    }
+
+    /// Render rentang frame ke file video (mp4/mov/mkv/webm/gif) lewat ffmpeg.
+    pub fn render_video(&self, opts: &RenderOptions) -> Result<(), String> {
+        let (start, end) = opts.frames.unwrap_or((0, self.duration - 1));
+        if start > end || end >= self.duration || start < 0 {
+            return Err(format!("rentang frame {start}-{end} tidak valid (durasi {})", self.duration));
+        }
+        let ext = opts.output.extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_lowercase();
+        let mut args: Vec<String> = vec![
+            "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        args.extend(["-s".into(), format!("{}x{}", self.width, self.height), "-r".into(), format!("{}", self.fps), "-i".into(), "-".into()]);
+        let codec: &[&str] = match ext.as_str() {
+            "webm" => &["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "30", "-pix_fmt", "yuv420p"],
+            "gif" => &["-vf", "split[a][b];[a]palettegen[p];[b][p]paletteuse"],
+            _ => &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium", "-movflags", "+faststart"],
+        };
+        args.extend(codec.iter().map(|s| s.to_string()));
+        args.push(opts.output.to_string_lossy().into_owned());
+
+        let mut child = Command::new(&opts.ffmpeg)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("gagal menjalankan ffmpeg ({}): {e}", opts.ffmpeg))?;
+        let mut stdin = child.stdin.take().unwrap();
+
+        let props = self.merged_props(&opts.props);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(opts.concurrency.unwrap_or(0))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let chunk = (pool.current_num_threads() * 4) as i64;
+        let total = end - start + 1;
+        let t0 = Instant::now();
+        let mut f = start;
+        while f <= end {
+            let upto = (f + chunk - 1).min(end);
+            let frames: Vec<Pixmap> = pool.install(|| (f..=upto).into_par_iter().map(|i| self.render_with(i, &props)).collect());
+            for pm in &frames {
+                stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg berhenti: {e}"))?;
+            }
+            let done = upto - start + 1;
+            if !opts.quiet {
+                eprint!(
+                    "\r  Rendering {}: {done}/{total} frame ({:.0}%) — {:.1} fps   ",
+                    self.id,
+                    done as f32 / total as f32 * 100.0,
+                    done as f32 / t0.elapsed().as_secs_f32().max(1e-3)
+                );
+            }
+            f = upto + 1;
+        }
+        drop(stdin);
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if !opts.quiet {
+            eprintln!();
+        }
+        if !status.success() {
+            return Err(format!("ffmpeg keluar dengan status {status}"));
+        }
+        Ok(())
+    }
+}
+
+/// Opsi untuk [`Composition::render_video`].
+#[derive(Clone, Debug)]
+pub struct RenderOptions {
+    pub output: PathBuf,
+    /// Rentang frame inklusif; `None` = semua.
+    pub frames: Option<(i64, i64)>,
+    pub props: HashMap<String, String>,
+    /// Jumlah thread; `None` = semua core.
+    pub concurrency: Option<usize>,
+    pub ffmpeg: String,
+    pub quiet: bool,
+}
+
+impl RenderOptions {
+    pub fn new(output: impl Into<PathBuf>) -> Self {
+        Self { output: output.into(), frames: None, props: HashMap::new(), concurrency: None, ffmpeg: "ffmpeg".into(), quiet: false }
+    }
+}
+
+/// Kumpulan komposisi + CLI (seperti `Root.tsx` + `npx remotion render`).
+#[derive(Default)]
+pub struct Project {
+    pub compositions: Vec<Composition>,
+}
+
+const USAGE: &str = "\
+Pemakaian:
+  <bin> list
+  <bin> render <id> [output.mp4|.webm|.gif] [--frames A-B] [--prop k=v]... [--concurrency N]
+  <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
+  <bin> all    [folder]            render semua komposisi ke folder (default: out/)";
+
+impl Project {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add(mut self, c: Composition) -> Self {
+        self.compositions.push(c);
+        self
+    }
+
+    pub fn get(&self, id: &str) -> Option<&Composition> {
+        self.compositions.iter().find(|c| c.id == id)
+    }
+
+    /// Jalankan CLI dengan argumen proses.
+    pub fn run(self) {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Err(e) = self.run_with(&args) {
+            eprintln!("error: {e}\n\n{USAGE}");
+            std::process::exit(1);
+        }
+    }
+
+    pub fn run_with(&self, args: &[String]) -> Result<(), String> {
+        let mut positional = Vec::new();
+        let mut props = HashMap::new();
+        let mut frames = None;
+        let mut frame = 0i64;
+        let mut concurrency = None;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} butuh nilai"));
+            match a.as_str() {
+                "--prop" | "-p" => {
+                    let kv = val(a)?;
+                    let (k, v) = kv.split_once('=').ok_or("format --prop harus key=value")?;
+                    props.insert(k.to_string(), v.to_string());
+                }
+                "--frames" => {
+                    let r = val(a)?;
+                    let (s, e) = r.split_once('-').ok_or("format --frames harus A-B")?;
+                    frames = Some((s.parse().map_err(|_| "frame awal bukan angka")?, e.parse().map_err(|_| "frame akhir bukan angka")?));
+                }
+                "--frame" => frame = val(a)?.parse().map_err(|_| "--frame bukan angka")?,
+                "--concurrency" => concurrency = Some(val(a)?.parse().map_err(|_| "--concurrency bukan angka")?),
+                "-h" | "--help" => {
+                    println!("{USAGE}");
+                    return Ok(());
+                }
+                _ => positional.push(a.clone()),
+            }
+        }
+        let comp = |id: Option<&String>| -> Result<&Composition, String> {
+            let id = id.ok_or("id komposisi wajib diisi")?;
+            self.get(id).ok_or_else(|| format!("komposisi '{id}' tidak ada (coba `list`)"))
+        };
+        match positional.first().map(String::as_str) {
+            None | Some("list") => {
+                println!("Komposisi:");
+                for c in &self.compositions {
+                    println!(
+                        "  {:<16} {}x{} @ {}fps, {} frame ({:.2}s)",
+                        c.id, c.width, c.height, c.fps, c.duration, c.duration as f32 / c.fps
+                    );
+                }
+                Ok(())
+            }
+            Some("render") => {
+                let c = comp(positional.get(1))?;
+                let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}.mp4", c.id));
+                ensure_parent(&out)?;
+                let t0 = Instant::now();
+                c.render_video(&RenderOptions { frames, props, concurrency, ..RenderOptions::new(&out) })?;
+                println!("✔ {out} ({:.1}s)", t0.elapsed().as_secs_f32());
+                Ok(())
+            }
+            Some("still") => {
+                let c = comp(positional.get(1))?;
+                let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}-{frame}.png", c.id));
+                ensure_parent(&out)?;
+                c.render_still(frame, &props, Path::new(&out))?;
+                println!("✔ {out}");
+                Ok(())
+            }
+            Some("all") => {
+                let dir = positional.get(1).cloned().unwrap_or_else(|| "out".into());
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                for c in &self.compositions {
+                    let out = format!("{dir}/{}.mp4", c.id);
+                    c.render_video(&RenderOptions { props: props.clone(), concurrency, ..RenderOptions::new(&out) })?;
+                    println!("✔ {out}");
+                }
+                Ok(())
+            }
+            Some(other) => Err(format!("perintah tidak dikenal: {other}")),
+        }
+    }
+}
+
+fn ensure_parent(out: &str) -> Result<(), String> {
+    if let Some(p) = Path::new(out).parent() {
+        if !p.as_os_str().is_empty() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
