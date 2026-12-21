@@ -1,5 +1,5 @@
-//! Video sebagai layer: frame di-decode lewat ffmpeg secara streaming,
-//! dengan cache kecil dan seek otomatis untuk akses acak (Studio).
+//! Video as a layer: frames are decoded via ffmpeg by streaming,
+//! with a small cache and automatic seeking for random access (Studio).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tiny_skia::{IntSize, Pixmap};
 
 const CACHE: usize = 96;
-/// Jika frame yang diminta lebih jauh dari ini di depan posisi decoder, lakukan seek.
+/// If the requested frame is further than this ahead of the decoder position, seek.
 const MAX_SKIP: i64 = 90;
 
 struct Decoder {
@@ -32,7 +32,7 @@ struct State {
     eof: Option<i64>,
 }
 
-/// Sumber video. Murah di-clone; aman dipakai dari banyak thread.
+/// Video source. Cheap to clone; safe to use from many threads.
 #[derive(Clone)]
 pub struct Video {
     inner: Arc<Inner>,
@@ -48,20 +48,20 @@ struct Inner {
 }
 
 impl Video {
-    /// Buka file video (butuh `ffprobe` & `ffmpeg` di PATH).
+    /// Open a video file (needs `ffprobe` & `ffmpeg` on PATH).
     pub fn open(path: impl Into<String>) -> Result<Self, String> {
         let path = path.into();
         let out = Command::new("ffprobe")
             .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "default=nw=1", &path])
             .output()
-            .map_err(|e| format!("gagal menjalankan ffprobe: {e}"))?;
+            .map_err(|e| format!("failed to run ffprobe: {e}"))?;
         if !out.status.success() {
-            return Err(format!("ffprobe gagal untuk {path}: {}", String::from_utf8_lossy(&out.stderr)));
+            return Err(format!("ffprobe failed for {path}: {}", String::from_utf8_lossy(&out.stderr)));
         }
         let s = String::from_utf8_lossy(&out.stdout);
         let get = |k: &str| s.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).map(str::trim).unwrap_or("");
-        let width: u32 = get("width").parse().map_err(|_| format!("{path}: tidak ada stream video"))?;
-        let height: u32 = get("height").parse().map_err(|_| format!("{path}: tinggi tidak valid"))?;
+        let width: u32 = get("width").parse().map_err(|_| format!("{path}: no video stream"))?;
+        let height: u32 = get("height").parse().map_err(|_| format!("{path}: invalid height"))?;
         let duration: f32 = get("duration").parse().unwrap_or(0.0);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -81,11 +81,11 @@ impl Video {
     pub fn height(&self) -> u32 {
         self.inner.height
     }
-    /// Durasi dalam detik.
+    /// Duration in seconds.
     pub fn duration(&self) -> f32 {
         self.inner.duration
     }
-    /// Durasi dalam frame pada `fps` tertentu.
+    /// Duration in frames at a given `fps`.
     pub fn duration_in_frames(&self, fps: f32) -> i64 {
         (self.inner.duration * fps).floor() as i64
     }
@@ -93,7 +93,7 @@ impl Video {
         &self.inner.path
     }
 
-    /// Ambil frame ke-`index` (pada laju `fps`). `None` jika di luar durasi video.
+    /// Fetch frame number `index` (at rate `fps`). `None` if outside the video duration.
     pub fn frame(&self, index: i64, fps: f32) -> Option<Arc<Pixmap>> {
         if index < 0 {
             return None;
@@ -123,7 +123,7 @@ impl Video {
             if dec.out.read_exact(&mut buf).is_err() {
                 let n = dec.next;
                 st.decoder = None;
-                // Jika berhenti sebelum frame yang diminta, catat akhir video.
+                // If it stops before the requested frame, record the end of the video.
                 st.eof = Some(st.eof.map_or(n, |e| e.min(n)));
                 return None;
             }

@@ -2,7 +2,7 @@
 name = "rustmotion"
 version = "0.1.0"
 edition = "2021"
-description = "Bikin video secara programatik dengan Rust — terinspirasi Remotion"
+description = "Make videos programmatically with Rust — inspired by Remotion"
 license = "MIT"
 
 [dependencies]

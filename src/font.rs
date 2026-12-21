@@ -1,7 +1,7 @@
-//! Font, text shaping (kerning, ligatur, RTL/bidi) dan rantai fallback font.
+//! Fonts, text shaping (kerning, ligatures, RTL/bidi), and font fallback chains.
 //!
-//! Shaping memakai `rustybuzz` (port HarfBuzz), urutan bidi memakai `unicode-bidi`.
-//! Teks dipecah per run arah (LTR/RTL), lalu per font yang punya glyph-nya.
+//! Shaping uses `rustybuzz` (a HarfBuzz port); bidi ordering uses `unicode-bidi`.
+//! Text is split into direction runs (LTR/RTL), then per font that has the glyphs.
 
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use unicode_bidi::BidiInfo;
 
 use crate::node::{Align, Color};
 
-/// Gambar glyph berwarna (emoji bitmap) yang sudah diposisikan.
+/// A positioned coloured glyph image (bitmap emoji).
 #[derive(Clone)]
 pub struct GlyphImage {
     pub pixmap: Arc<Pixmap>,
@@ -26,19 +26,19 @@ pub struct GlyphImage {
     pub h: f32,
 }
 
-/// Hasil tata letak teks: outline biasa + glyph berwarna.
+/// Result of text layout: plain outlines + coloured glyphs.
 #[derive(Clone, Default)]
 pub struct TextLayout {
-    /// Glyph outline biasa (diwarnai dengan paint teks).
+    /// Plain outline glyphs (coloured with the text paint).
     pub path: Option<Path>,
-    /// Glyph bitmap berwarna (CBDT/sbix — Noto Color Emoji, Apple Color Emoji).
+    /// Coloured bitmap glyphs (CBDT/sbix — Noto Color Emoji, Apple Color Emoji).
     pub images: Vec<GlyphImage>,
-    /// Layer glyph vektor berwarna (COLR — mis. Segoe UI Emoji).
+    /// Coloured vector glyph layers (COLR — e.g. Segoe UI Emoji).
     pub layers: Vec<(Path, Color)>,
 }
 
 impl TextLayout {
-    /// Kotak pembatas (koordinat lokal).
+    /// Bounding box (local coordinates).
     pub fn bounds(&self) -> Option<tiny_skia::Rect> {
         let mut r: Option<(f32, f32, f32, f32)> = None;
         let mut add = |l: f32, t: f32, rr: f32, b: f32| {
@@ -63,7 +63,7 @@ impl TextLayout {
     }
 }
 
-/// Decode PNG glyph sekali saja (cache global).
+/// Decode a glyph PNG only once (global cache).
 fn raster_glyph(face: &ttf_parser::Face, key: usize, gid: GlyphId, ppem: u16) -> Option<(Arc<Pixmap>, f32, f32, f32, f32, u16)> {
     type Entry = Option<(Arc<Pixmap>, f32, f32, f32, f32, u16)>;
     static CACHE: OnceLock<Mutex<HashMap<(usize, u16, u16), Entry>>> = OnceLock::new();
@@ -82,8 +82,8 @@ fn raster_glyph(face: &ttf_parser::Face, key: usize, gid: GlyphId, ppem: u16) ->
     v
 }
 
-/// Painter COLR sederhana: setiap layer = (outline ter-clip, warna).
-/// COLRv0 (layer warna solid) akurat; gradien COLRv1 didekati dengan warna rata-rata stop-nya.
+/// Simple COLR painter: every layer = (clipped outline, colour).
+/// COLRv0 (solid colour layers) is exact; COLRv1 gradients are approximated by the average of their stops.
 struct ColrPainter<'f, 'a> {
     face: &'f ttf_parser::Face<'a>,
     base: tiny_skia::Transform,
@@ -116,7 +116,7 @@ impl<'a> colr::Painter<'a> for ColrPainter<'_, 'a> {
         let mut pb = PathBuilder::new();
         let mut b = Builder { pb: &mut pb, ox: 0.0, oy: 0.0, s: 1.0 };
         self.face.outline_glyph(glyph_id, &mut b);
-        // Koordinat font (y ke atas) → transform aktif.
+        // Font coordinates (y up) → active transform.
         self.current = pb.finish().and_then(|p| p.transform(self.ts().pre_scale(1.0, -1.0)));
     }
     fn paint(&mut self, paint: colr::Paint<'a>) {
@@ -144,7 +144,7 @@ impl<'a> colr::Painter<'a> for ColrPainter<'_, 'a> {
     fn pop_layer(&mut self) {}
     fn push_transform(&mut self, t: ttf_parser::Transform) {
         let m = tiny_skia::Transform::from_row(t.a, t.b, t.c, t.d, t.e, t.f);
-        // Transform COLR berada di ruang font (y ke atas): flip → terapkan → flip balik.
+        // COLR transforms live in font space (y up): flip → apply → flip back.
         let flip = tiny_skia::Transform::from_scale(1.0, -1.0);
         let local = flip.pre_concat(m).pre_concat(flip);
         let next = self.ts().pre_concat(local);
@@ -155,14 +155,14 @@ impl<'a> colr::Painter<'a> for ColrPainter<'_, 'a> {
     }
 }
 
-/// Font TrueType/OpenType, opsional dengan font cadangan (fallback).
-/// Murah untuk di-clone (isinya `Arc`).
+/// TrueType/OpenType font, optionally with backup fonts (fallback).
+/// Cheap to clone (it holds `Arc`s).
 #[derive(Clone)]
 pub struct Font {
     faces: Arc<Vec<Arc<Vec<u8>>>>,
 }
 
-/// Satu glyph hasil shaping, sudah dalam piksel.
+/// A single shaped glyph, already in pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct PositionedGlyph {
     pub face: usize,
@@ -188,7 +188,7 @@ const BOLD: &[&str] = &[
     "/Library/Fonts/Arial Bold.ttf",
     "C:\\Windows\\Fonts\\arialbd.ttf",
 ];
-/// Font dengan cakupan Unicode luas (Arab, Ibrani, Yunani, Sirilik, simbol).
+/// Font with wide Unicode coverage (Arabic, Hebrew, Greek, Cyrillic, symbols).
 const WIDE: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -196,7 +196,7 @@ const WIDE: &[&str] = &[
     "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
     "C:\\Windows\\Fonts\\seguisym.ttf",
 ];
-/// Font emoji berwarna.
+/// Colour emoji font.
 const EMOJI: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
@@ -212,25 +212,25 @@ const WIDE_BOLD: &[&str] = &[
 
 impl Font {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
-        rustybuzz::Face::from_slice(&data, 0).ok_or("font tidak valid")?;
+        rustybuzz::Face::from_slice(&data, 0).ok_or("invalid font")?;
         Ok(Self { faces: Arc::new(vec![Arc::new(data)]) })
     }
 
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
         let p = path.as_ref();
-        let data = std::fs::read(p).map_err(|e| format!("gagal membaca {}: {e}", p.display()))?;
+        let data = std::fs::read(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
         Self::from_bytes(data).map_err(|e| format!("{}: {e}", p.display()))
     }
 
-    /// Coba beberapa path secara berurutan; pakai yang pertama berhasil.
+    /// Try several paths in order; use the first that succeeds.
     pub fn find(paths: &[&str]) -> Result<Self, String> {
         paths
             .iter()
             .find_map(|p| Self::load(p).ok())
-            .ok_or_else(|| format!("tidak ada font yang ditemukan dari: {paths:?}"))
+            .ok_or_else(|| format!("no font found among: {paths:?}"))
     }
 
-    /// Tambahkan font cadangan untuk karakter yang tidak ada di font ini.
+    /// Add a backup font for characters missing from this font.
     pub fn fallback(&self, other: &Font) -> Font {
         let mut v = (*self.faces).clone();
         for f in other.faces.iter() {
@@ -241,8 +241,8 @@ impl Font {
         Font { faces: Arc::new(v) }
     }
 
-    /// Font sans-serif bawaan sistem, otomatis diberi fallback berjangkauan luas
-    /// (agar Arab/Ibrani/dll. tetap tampil). Bisa ditimpa env `RUSTMOTION_FONT`.
+    /// The system's default sans-serif font, automatically given a wide-coverage fallback
+    /// (so Arabic/Hebrew/etc. still render). Can be overridden with the env var `RUSTMOTION_FONT`.
     pub fn system_sans(bold: bool) -> Result<Self, String> {
         let base = if let Ok(p) = std::env::var("RUSTMOTION_FONT") {
             Self::load(p)?
@@ -262,16 +262,16 @@ impl Font {
         })
     }
 
-    /// Font emoji berwarna bawaan sistem (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji).
+    /// The system's colour emoji font (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji).
     pub fn emoji() -> Result<Self, String> {
         Self::find(EMOJI)
     }
 
     fn face(&self, i: usize) -> rustybuzz::Face<'_> {
-        rustybuzz::Face::from_slice(&self.faces[i], 0).expect("font sudah divalidasi saat load")
+        rustybuzz::Face::from_slice(&self.faces[i], 0).expect("font was validated at load time")
     }
 
-    /// Shape satu baris: kembalikan glyph berurutan visual (kiri→kanan) + lebar total.
+    /// Shape one line: returns glyphs in visual order (left→right) + the total width.
     pub fn shape_line(&self, line: &str, size: f32, letter_spacing: f32) -> (Vec<PositionedGlyph>, f32) {
         let mut out = Vec::new();
         if line.is_empty() {
@@ -285,14 +285,14 @@ impl Font {
             for run in runs {
                 let rtl = levels[run.start].is_rtl();
                 let text = &line[run.clone()];
-                // Pecah run per font yang punya glyph-nya.
+                // Split the run per font that has the glyphs.
                 let mut segs: Vec<(usize, String)> = Vec::new();
                 let mut it = text.chars().peekable();
                 while let Some(ch) = it.next() {
                     let has = |fi: usize| faces[fi].glyph_index(ch).is_some();
                     let next_vs = matches!(it.peek(), Some('\u{FE0F}' | '\u{20E3}'));
                     let cur = segs.last().map(|s| s.0);
-                    // Emoji: utamakan font berwarna walau font teks juga punya glyph hitam-putihnya.
+                    // Emoji: prefer the colour font even if the text font also has a monochrome glyph.
                     let color_fi = if (is_emoji(ch) || next_vs) && !matches!(ch, '\u{FE0F}' | '\u{20E3}' | '\u{200D}') { (0..faces.len()).find(|&i| has(i) && is_color_face(&faces[i])) } else { None };
                     let joiner = matches!(ch, '\u{200D}' | '\u{FE0F}' | '\u{20E3}') || ('\u{1F3FB}'..='\u{1F3FF}').contains(&ch);
                     let fi = match (color_fi, cur) {
@@ -306,7 +306,7 @@ impl Font {
                         _ => segs.push((fi, ch.to_string())),
                     }
                 }
-                // Dalam run RTL, segmen ditampilkan dari kanan ke kiri.
+                // In an RTL run, segments are shown right to left.
                 if rtl {
                     segs.reverse();
                 }
@@ -336,18 +336,18 @@ impl Font {
         (out, width)
     }
 
-    /// Lebar satu baris teks dalam piksel (sudah memperhitungkan kerning).
+    /// Width of one line of text in pixels (kerning included).
     pub fn measure(&self, line: &str, size: f32, letter_spacing: f32) -> f32 {
         self.shape_line(line, size, letter_spacing).1
     }
 
-    /// Pecah teks menjadi baris-baris yang lebarnya ≤ `max_width` (word wrap).
-    /// `\n` tetap memaksa baris baru; kata yang terlalu panjang dipecah per karakter.
+    /// Break text into lines no wider than `max_width` (word wrap).
+    /// `\n` still forces a new line; words that are too long are broken per character.
     pub fn wrap(&self, text: &str, size: f32, max_width: f32, letter_spacing: f32) -> Vec<String> {
         let mut lines = Vec::new();
         for para in text.split('\n') {
             let mut line = String::new();
-            // Token = spasi di depan + satu kata, agar spasi asli dipertahankan.
+            // Token = leading space + one word, so the original spaces are preserved.
             let mut tokens: Vec<String> = Vec::new();
             let mut cur = String::new();
             let mut in_word = false;
@@ -370,7 +370,7 @@ impl Font {
                     lines.push(line.trim_end().to_string());
                     line = tok.trim_start().to_string();
                 }
-                // Kata tunggal yang lebih lebar dari max_width: pecah per karakter.
+                // A single word wider than max_width: break per character.
                 while self.measure(line.trim_end(), size, letter_spacing) > max_width && line.chars().count() > 1 {
                     let mut head = String::new();
                     for ch in line.chars() {
@@ -393,7 +393,7 @@ impl Font {
         lines
     }
 
-    /// Ukuran kotak teks (lebar, tinggi) — seperti `measureText()` di `@remotion/layout-utils`.
+    /// Size of the text box (width, height) — like `measureText()` in `@remotion/layout-utils`.
     pub fn measure_text(&self, text: &str, size: f32, line_height: f32, letter_spacing: f32, max_width: Option<f32>) -> (f32, f32) {
         let lines = self.lines(text, size, letter_spacing, max_width);
         let w = lines.iter().map(|l| self.measure(l, size, letter_spacing)).fold(0.0, f32::max);
@@ -401,7 +401,7 @@ impl Font {
         (w, h)
     }
 
-    /// Ukuran font terbesar agar baris terlebar muat di `max_width` (seperti `fitText()`).
+    /// Largest font size at which the widest line fits within `max_width` (like `fitText()`).
     pub fn fit_size(&self, text: &str, max_width: f32) -> f32 {
         let probe = 100.0;
         let w = text.split('\n').map(|l| self.measure(l, probe, 0.0)).fold(0.0, f32::max);
@@ -415,7 +415,7 @@ impl Font {
         }
     }
 
-    /// Tata letak teks lengkap: outline + emoji berwarna.
+    /// Full text layout: outlines + colour emoji.
     #[allow(clippy::too_many_arguments)]
     pub fn layout_text(
         &self,
@@ -447,17 +447,17 @@ impl Font {
                 let s = size / upem;
                 let (gx, gy) = (start + g.x, baseline + g.y);
                 let gid = GlyphId(g.glyph);
-                // 1) Bitmap berwarna.
+                // 1) Colour bitmap.
                 let key = Arc::as_ptr(&self.faces[g.face]) as usize;
                 if let Some((pm, ix, iy, iw, ih, ppem)) = raster_glyph(face, key, gid, size.round().clamp(1.0, 512.0) as u16) {
                     let k = size / ppem as f32;
-                    // Lebar/tinggi diambil dari bitmap asli; offset y = tepi bawah relatif baseline.
+                    // Width/height come from the original bitmap; y offset = bottom edge relative to the baseline.
                     let (w, h) = (pm.width() as f32 * k, pm.height() as f32 * k);
                     let _ = (iw, ih);
                     out.images.push(GlyphImage { pixmap: pm, x: gx + ix * k, y: gy - iy * k - h, w, h });
                     continue;
                 }
-                // 2) Glyph vektor berwarna (COLR).
+                // 2) Coloured vector glyph (COLR).
                 if face.is_color_glyph(gid) {
                     let base = tiny_skia::Transform::from_row(s, 0.0, 0.0, s, gx, gy);
                     let mut p = ColrPainter { face, base, stack: Vec::new(), current: None, clips: Vec::new(), out: Vec::new() };
@@ -466,7 +466,7 @@ impl Font {
                         continue;
                     }
                 }
-                // 3) Outline biasa.
+                // 3) Plain outline.
                 let mut b = Builder { pb: &mut pb, ox: gx, oy: gy, s };
                 face.outline_glyph(gid, &mut b);
             }
@@ -475,8 +475,8 @@ impl Font {
         out
     }
 
-    /// Ubah teks (boleh multi-baris dengan `\n`) jadi satu `Path`.
-    /// `(x, y)` = titik atas kotak teks; horizontalnya kiri/tengah/kanan sesuai `align`.
+    /// Turn text (may be multi-line with `\n`) into a single `Path`.
+    /// `(x, y)` = top of the text box; horizontally left/centre/right according to `align`.
     #[allow(clippy::too_many_arguments)]
     pub fn text_path(
         &self,
@@ -512,7 +512,7 @@ impl Font {
     }
 }
 
-/// Karakter yang biasanya ditampilkan sebagai emoji.
+/// Characters that are normally shown as emoji.
 fn is_emoji(c: char) -> bool {
     matches!(c as u32,
         0x1F000..=0x1FAFF | 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x2300..=0x23FF | 0x2190..=0x21FF | 0x3030 | 0x303D | 0x3297 | 0x3299 | 0x00A9 | 0x00AE | 0x2122)
@@ -573,24 +573,24 @@ mod tests {
     fn emoji_uses_color_bitmap() {
         let (Some(dv), Ok(em)) = (dejavu(), Font::emoji()) else { return };
         let f = dv.fallback(&em);
-        let l = f.layout_text("Hai 🎬🚀👨‍👩‍👧", 0.0, 0.0, 64.0, Align::Left, 1.2, 0.0, None);
-        assert!(l.path.is_some(), "teks biasa tetap outline");
-        // 3 emoji → 3 gambar (keluarga ZWJ digabung jadi satu glyph oleh shaping).
-        assert_eq!(l.images.len(), 3, "jumlah gambar emoji");
-        // Keycap 1️⃣ = satu glyph berwarna.
+        let l = f.layout_text("Hey 🎬🚀👨‍👩‍👧", 0.0, 0.0, 64.0, Align::Left, 1.2, 0.0, None);
+        assert!(l.path.is_some(), "plain text stays an outline");
+        // 3 emoji → 3 images (the ZWJ family is merged into one glyph by shaping).
+        assert_eq!(l.images.len(), 3, "number of emoji images");
+        // Keycap 1️⃣ = one coloured glyph.
         let k = f.layout_text("1\u{FE0F}\u{20E3}", 0.0, 0.0, 64.0, Align::Left, 1.2, 0.0, None);
         assert_eq!((k.images.len(), k.path.is_none()), (1, true));
         for i in &l.images {
-            assert!((i.h - 64.0).abs() < 16.0, "tinggi emoji ≈ ukuran font: {}", i.h);
+            assert!((i.h - 64.0).abs() < 16.0, "emoji height ≈ font size: {}", i.h);
         }
-        // Emoji berada setelah teks "Hai " dan berurutan ke kanan.
+        // The emoji come after the text "Hey " and run left to right.
         assert!(l.images[0].x > 60.0 && l.images[1].x > l.images[0].x);
     }
 
     #[test]
     fn wrap_respects_width() {
         let Some(f) = dejavu() else { return };
-        let text = "Rustmotion membuat video dengan kode Rust yang cepat dan aman";
+        let text = "Rustmotion makes videos with fast and safe Rust code";
         let lines = f.wrap(text, 40.0, 400.0, 0.0);
         assert!(lines.len() >= 3, "{lines:?}");
         for l in &lines {
@@ -598,26 +598,26 @@ mod tests {
             assert_eq!(l, l.trim());
         }
         assert_eq!(lines.join(" "), text);
-        // Kata sangat panjang dipecah per karakter.
+        // A very long word is broken per character.
         let long = f.wrap("Supercalifragilisticexpialidocious", 40.0, 200.0, 0.0);
         assert!(long.len() > 1 && long.iter().all(|l| f.measure(l, 40.0, 0.0) <= 200.0));
-        // \n tetap dihormati.
+        // \n is still respected.
         assert_eq!(f.wrap("a\nb", 40.0, 1000.0, 0.0), vec!["a", "b"]);
     }
 
     #[test]
     fn fit_size_fills_width() {
         let Some(f) = dejavu() else { return };
-        let s = f.fit_size("Judul Besar", 800.0);
-        assert!((f.measure("Judul Besar", s, 0.0) - 800.0).abs() < 1.0);
-        let (w, h) = f.measure_text("satu dua tiga empat", 40.0, 1.5, 0.0, Some(150.0));
+        let s = f.fit_size("Big Title", 800.0);
+        assert!((f.measure("Big Title", s, 0.0) - 800.0).abs() < 1.0);
+        let (w, h) = f.measure_text("one two three four", 40.0, 1.5, 0.0, Some(150.0));
         assert!(w <= 150.0 && h > 40.0 * 2.0);
     }
 
     #[test]
     fn kerning_reduces_width() {
         let Some(f) = dejavu() else { return };
-        // "AV" memiliki pasangan kerning di DejaVu Sans.
+        // "AV" has a kerning pair in DejaVu Sans.
         let pair = f.measure("AV", 100.0, 0.0);
         let sep = f.measure("A", 100.0, 0.0) + f.measure("V", 100.0, 0.0);
         assert!(pair < sep - 1.0, "AV={pair} A+V={sep}");
@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn rtl_is_reordered() {
         let Some(f) = dejavu() else { return };
-        // Ibrani "שלום": glyph pertama di layar harus huruf terakhir (ם).
+        // Hebrew "שלום": the first glyph on screen must be the last letter (ם).
         let (g, _) = f.shape_line("שלום", 50.0, 0.0);
         let face = f.face(0);
         let last = face.glyph_index('ם').unwrap().0;

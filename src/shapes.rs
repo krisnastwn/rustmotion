@@ -1,14 +1,14 @@
-//! Bentuk siap pakai, setara `@remotion/shapes`.
+//! Ready-made shapes, the equivalent of `@remotion/shapes`.
 //!
-//! Semua mengembalikan [`Node`] berisi path (isi putih) yang bisa diberi
-//! `.fill()`, `.stroke()`, `.trim()`, `.evolve()`, dsb. Sudut polygon/bintang/segitiga
-//! bisa dibulatkan dengan `.radius(r)`.
+//! All of them return a [`Node`] holding a path (white fill) that can take
+//! `.fill()`, `.stroke()`, `.trim()`, `.evolve()`, etc. The corners of polygons, stars, and
+//! triangles can be rounded with `.radius(r)`.
 
 use tiny_skia::{Path, PathBuilder};
 
 use crate::node::{path, polygon, Node};
 
-/// Bintang dengan `points` ujung, jari-jari luar & dalam. Ujung pertama menghadap ke atas.
+/// Star with `points` tips, outer and inner radius. The first tip points up.
 pub fn star(cx: f32, cy: f32, points: usize, outer: f32, inner: f32) -> Node {
     let n = points.max(2) * 2;
     let pts: Vec<_> = (0..n)
@@ -21,7 +21,7 @@ pub fn star(cx: f32, cy: f32, points: usize, outer: f32, inner: f32) -> Node {
     polygon(&pts)
 }
 
-/// Polygon beraturan dengan `sides` sisi, titik pertama di atas.
+/// Regular polygon with `sides` sides, first vertex at the top.
 pub fn regular_polygon(cx: f32, cy: f32, r: f32, sides: usize) -> Node {
     let n = sides.max(3);
     let pts: Vec<_> = (0..n)
@@ -33,7 +33,7 @@ pub fn regular_polygon(cx: f32, cy: f32, r: f32, sides: usize) -> Node {
     polygon(&pts)
 }
 
-/// Arah ujung segitiga.
+/// Direction a triangle points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pointing {
     Up,
@@ -42,7 +42,7 @@ pub enum Pointing {
     Right,
 }
 
-/// Segitiga sama sisi dengan panjang sisi `size`, berpusat di (cx, cy) (pusat kotak pembatas).
+/// Equilateral triangle with side length `size`, centred at (cx, cy) (centre of the bounding box).
 pub fn triangle(cx: f32, cy: f32, size: f32, dir: Pointing) -> Node {
     let h = size * 3f32.sqrt() / 2.0;
     let (a, b) = (size / 2.0, h / 2.0);
@@ -55,7 +55,7 @@ pub fn triangle(cx: f32, cy: f32, size: f32, dir: Pointing) -> Node {
     polygon(&pts)
 }
 
-/// Elips.
+/// Ellipse.
 pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Node {
     match tiny_skia::Rect::from_xywh(cx - rx, cy - ry, 2.0 * rx, 2.0 * ry).and_then(PathBuilder::from_oval) {
         Some(p) => path(p),
@@ -63,7 +63,7 @@ pub fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Node {
     }
 }
 
-/// Juring / pie chart: `progress` 0..1 dari arah jam 12 searah jarum jam.
+/// Pie slice / pie chart: `progress` 0..1, clockwise from 12 o'clock.
 pub fn pie(cx: f32, cy: f32, r: f32, progress: f32) -> Node {
     let p = progress.clamp(0.0, 1.0);
     if p >= 0.9999 {
@@ -98,18 +98,18 @@ pub fn pie(cx: f32, cy: f32, r: f32, progress: f32) -> Node {
     pb.finish().map(path).unwrap_or_default()
 }
 
-/// Hati selebar `size`, berpusat di (cx, cy).
+/// Heart `size` wide, centred at (cx, cy).
 pub fn heart(cx: f32, cy: f32, size: f32) -> Node {
     let s = size / 100.0;
-    // Didesain di kotak 100×90, pusat (50, 45).
+    // Designed in a 100×90 box, centre (50, 45).
     let d = "M50 88 C 22 66 0 50 0 28 C 0 12 12 0 27 0 C 37 0 45 5 50 13 C 55 5 63 0 73 0 C 88 0 100 12 100 28 C 100 50 78 66 50 88 Z";
-    let p = crate::paths::parse_svg(d).expect("path hati valid");
+    let p = crate::paths::parse_svg(d).expect("valid heart path");
     p.transform(tiny_skia::Transform::from_row(s, 0.0, 0.0, s, cx - 50.0 * s, cy - 45.0 * s))
         .map(path)
         .unwrap_or_default()
 }
 
-/// Polygon dengan sudut dibulatkan (jari-jari dibatasi setengah sisi terpendek di sekitarnya).
+/// Polygon with rounded corners (radius is capped at half of the shortest adjacent side).
 pub(crate) fn rounded_polygon(pts: &[(f32, f32)], r: f32) -> Option<Path> {
     let n = pts.len();
     if n < 3 || r <= 0.0 {
@@ -128,7 +128,7 @@ pub(crate) fn rounded_polygon(pts: &[(f32, f32)], r: f32) -> Option<Path> {
         }
         let cos = ((d1x * d2x + d1y * d2y) / (l1 * l2)).clamp(-1.0, 1.0);
         let half = cos.acos() / 2.0;
-        // Jarak dari sudut ke titik singgung.
+        // Distance from the corner to the tangent point.
         let t = (r / half.tan().max(1e-4)).min(l1 / 2.0).min(l2 / 2.0);
         let a = (cur.0 + d1x / l1 * t, cur.1 + d1y / l1 * t);
         let b = (cur.0 + d2x / l2 * t, cur.1 + d2y / l2 * t);
@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn shapes_have_expected_bounds() {
         let s = shape_path(&star(100.0, 100.0, 5, 50.0, 20.0));
-        assert!((s.bounds().top() - 50.0).abs() < 0.01, "ujung bintang di atas");
+        assert!((s.bounds().top() - 50.0).abs() < 0.01, "star tip at the top");
         let h = shape_path(&regular_polygon(0.0, 0.0, 10.0, 6));
         assert_eq!(h.points().len(), 6);
         let t = shape_path(&triangle(50.0, 50.0, 40.0, Pointing::Right));
@@ -178,7 +178,7 @@ mod tests {
         assert!((hp.bounds().width() - 100.0).abs() < 0.5);
         let p = shape_path(&pie(0.0, 0.0, 10.0, 0.25));
         let b = p.bounds();
-        assert!(b.left() > -0.01 && b.bottom() < 0.01, "seperempat kanan-atas: {b:?}");
+        assert!(b.left() > -0.01 && b.bottom() < 0.01, "top-right quarter: {b:?}");
         assert!(matches!(pie(0.0, 0.0, 1.0, 0.0), Node::Empty));
     }
 
@@ -186,7 +186,7 @@ mod tests {
     fn rounded_corners_shrink_bounds() {
         let sq = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
         let p = rounded_polygon(&sq, 20.0).unwrap();
-        // Sudut kiri atas tidak lagi tersentuh.
+        // The top-left corner is no longer touched.
         let m = crate::paths::PathMeasure::new(&p);
         assert!(m.length() < 400.0 && m.length() > 360.0, "{}", m.length());
     }

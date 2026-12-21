@@ -1,18 +1,18 @@
-//! Helper animasi: `interpolate`, `spring`, dan `Easing` (mirip API Remotion).
+//! Animation helpers: `interpolate`, `spring`, and `Easing` (similar to the Remotion API).
 
-/// Perilaku di luar rentang input.
+/// Behaviour outside the input range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Extrapolate {
-    /// Lanjutkan garis linear (default Remotion).
+    /// Continue the line linearly (Remotion's default).
     #[default]
     Extend,
-    /// Kunci pada nilai output terdekat.
+    /// Clamp to the nearest output value.
     Clamp,
-    /// Kembalikan nilai input apa adanya.
+    /// Return the input value unchanged.
     Identity,
 }
 
-/// Kurva easing. Semua menerima `t` di 0..=1.
+/// Easing curve. All variants accept `t` in 0..=1.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Easing {
     #[default]
@@ -20,9 +20,9 @@ pub enum Easing {
     EaseIn,
     EaseOut,
     EaseInOut,
-    /// `cubic-bezier(x1, y1, x2, y2)` seperti CSS.
+    /// `cubic-bezier(x1, y1, x2, y2)` as in CSS.
     Bezier(f32, f32, f32, f32),
-    /// Melewati target sedikit lalu kembali.
+    /// Overshoots the target slightly, then settles back.
     BackOut,
     Bounce,
     ElasticOut,
@@ -81,7 +81,7 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
         let u = 1.0 - t;
         3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
     };
-    // Newton-Raphson, fallback ke bisection.
+    // Newton-Raphson, falling back to bisection.
     let mut t = x;
     for _ in 0..8 {
         let err = bez(x1, x2, t) - x;
@@ -107,7 +107,7 @@ fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, x: f32) -> f32 {
     bez(y1, y2, t)
 }
 
-/// Opsi lengkap untuk [`interpolate_with`].
+/// Full options for [`interpolate_with`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct InterpolateOptions {
     pub easing: Easing,
@@ -116,7 +116,7 @@ pub struct InterpolateOptions {
 }
 
 impl InterpolateOptions {
-    /// Clamp di kedua sisi — pilihan paling umum untuk animasi.
+    /// Clamp on both sides — the most common choice for animations.
     pub fn clamp() -> Self {
         Self { easing: Easing::Linear, left: Extrapolate::Clamp, right: Extrapolate::Clamp }
     }
@@ -126,7 +126,7 @@ impl InterpolateOptions {
     }
 }
 
-/// Petakan `input` dari `input_range` ke `output_range` (linear, extrapolate extend).
+/// Map `input` from `input_range` to `output_range` (linear, extrapolate extend).
 ///
 /// ```
 /// use rustmotion::interpolate;
@@ -136,7 +136,7 @@ pub fn interpolate(input: f32, input_range: &[f32], output_range: &[f32]) -> f32
     interpolate_with(input, input_range, output_range, InterpolateOptions::default())
 }
 
-/// Seperti [`interpolate`] tapi hasil di-clamp ke output_range.
+/// Like [`interpolate`], but the result is clamped to output_range.
 pub fn interpolate_clamped(input: f32, input_range: &[f32], output_range: &[f32]) -> f32 {
     interpolate_with(input, input_range, output_range, InterpolateOptions::clamp())
 }
@@ -147,13 +147,13 @@ pub fn interpolate_with(
     output_range: &[f32],
     opts: InterpolateOptions,
 ) -> f32 {
-    assert!(input_range.len() >= 2, "input_range minimal 2 nilai");
-    assert_eq!(input_range.len(), output_range.len(), "panjang input_range dan output_range harus sama");
+    assert!(input_range.len() >= 2, "input_range needs at least 2 values");
+    assert_eq!(input_range.len(), output_range.len(), "input_range and output_range must have the same length");
     assert!(
         input_range.windows(2).all(|w| w[0] < w[1]),
-        "input_range harus naik secara ketat"
+        "input_range must be strictly increasing"
     );
-    // Pilih segmen.
+    // Pick the segment.
     let n = input_range.len();
     let mut i = 0;
     while i < n - 2 && input > input_range[i + 1] {
@@ -184,7 +184,7 @@ pub fn interpolate_with(
     out0 + (out1 - out0) * t
 }
 
-/// Konfigurasi fisika pegas (default sama dengan Remotion).
+/// Spring physics configuration (defaults match Remotion).
 #[derive(Clone, Copy, Debug)]
 pub struct SpringConfig {
     pub damping: f32,
@@ -200,17 +200,17 @@ impl Default for SpringConfig {
 }
 
 impl SpringConfig {
-    /// Pegas halus tanpa memantul.
+    /// Smooth spring without bouncing.
     pub fn smooth() -> Self {
         Self { damping: 200.0, ..Default::default() }
     }
-    /// Pegas memantul.
+    /// Bouncy spring.
     pub fn bouncy() -> Self {
         Self { damping: 8.0, stiffness: 180.0, ..Default::default() }
     }
 }
 
-/// Animasi pegas dari 0 ke 1 (dihitung analitik, deterministik per frame).
+/// Spring animation from 0 to 1 (computed analytically, deterministic per frame).
 pub fn spring(frame: f32, fps: f32, config: SpringConfig) -> f32 {
     spring_from_to(frame, fps, config, 0.0, 1.0)
 }
@@ -222,7 +222,7 @@ pub fn spring_from_to(frame: f32, fps: f32, c: SpringConfig, from: f32, to: f32)
     let t = frame / fps;
     let w0 = (c.stiffness / c.mass).sqrt();
     let zeta = c.damping / (2.0 * (c.stiffness * c.mass).sqrt());
-    let x0 = -1.0f32; // simpangan awal relatif terhadap target
+    let x0 = -1.0f32; // initial displacement relative to the target
     let v0 = 0.0f32;
     let x = if zeta < 1.0 {
         let wd = w0 * (1.0 - zeta * zeta).sqrt();

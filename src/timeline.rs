@@ -1,8 +1,8 @@
-//! Kumpulkan `Sequence` di sebuah komposisi untuk timeline Studio.
+//! Collect the `Sequence`s in a composition for the Studio timeline.
 //!
-//! Pohon node dievaluasi (tanpa dirender) di setiap frame sampel; setiap
-//! `Sequence` yang ditemui dicatat dengan posisi absolutnya. Sequence di dalam
-//! `loop_sequence`/`freeze` (waktu dipetakan ulang) tidak ditelusuri.
+//! The node tree is evaluated (without rendering) at each sampled frame; every
+//! `Sequence` encountered is recorded with its absolute position. Sequences inside
+//! `loop_sequence`/`freeze` (remapped time) are not traversed.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,19 +14,19 @@ use crate::project::Composition;
 use crate::render::sequence_ctx;
 use crate::Ctx;
 
-/// Satu baris timeline.
+/// One timeline row.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SequenceInfo {
-    /// Frame absolut mulai.
+    /// Absolute start frame.
     pub from: i64,
-    /// Durasi (frame), sudah dipotong ke akhir induknya/komposisi.
+    /// Duration (frames), already clipped to the end of its parent/composition.
     pub duration: i64,
-    /// Kedalaman (0 = langsung di komposisi).
+    /// Depth (0 = directly in the composition).
     pub depth: usize,
     pub name: Option<String>,
 }
 
-/// Batas jumlah frame yang dievaluasi.
+/// Cap on the number of frames evaluated.
 const MAX_SAMPLES: i64 = 3000;
 
 fn walk(node: &Node, ctx: &Ctx, offset: i64, end: i64, depth: usize, out: &mut Vec<SequenceInfo>) {
@@ -55,7 +55,7 @@ fn walk(node: &Node, ctx: &Ctx, offset: i64, end: i64, depth: usize, out: &mut V
     }
 }
 
-/// Semua sequence di komposisi `c` (yang sudah di-[`Composition::resolve`]).
+/// All sequences in composition `c` (already passed through [`Composition::resolve`]).
 pub fn collect(c: &Composition, props: &Arc<HashMap<String, String>>) -> Vec<SequenceInfo> {
     let step = (c.duration / MAX_SAMPLES).max(1);
     let frames: Vec<i64> = (0..c.duration).step_by(step as usize).collect();
@@ -84,7 +84,7 @@ mod tests {
     fn finds_nested_and_named() {
         let c = Composition::new("t", 10, 10, 30.0, 100, |_| {
             group([
-                Series::new().then_named("A", 40, |_| sequence(5, 10, |_| Node::Empty).named("dalam")).then(60, |_| Node::Empty).build(),
+                Series::new().then_named("A", 40, |_| sequence(5, 10, |_| Node::Empty).named("inner")).then(60, |_| Node::Empty).build(),
                 TransitionSeries::new().then_named("X", 50, |_| Node::Empty).transition(Presentation::fade(), 10).then_named("Y", 60, |_| Node::Empty).build(),
             ])
         });
@@ -92,9 +92,9 @@ mod tests {
         let t = collect(&c, &p);
         let find = |n: &str| t.iter().find(|s| s.name.as_deref() == Some(n)).cloned().unwrap();
         assert_eq!(find("A"), SequenceInfo { from: 0, duration: 40, depth: 0, name: Some("A".into()) });
-        assert_eq!(find("dalam"), SequenceInfo { from: 5, duration: 10, depth: 1, name: Some("dalam".into()) });
+        assert_eq!(find("inner"), SequenceInfo { from: 5, duration: 10, depth: 1, name: Some("inner".into()) });
         assert_eq!((find("X").from, find("Y").from, find("Y").duration), (0, 40, 60));
-        // Sequence tanpa nama tetap ada.
+        // An unnamed sequence is still present.
         assert!(t.iter().any(|s| s.name.is_none() && s.from == 40 && s.duration == 60));
     }
 }

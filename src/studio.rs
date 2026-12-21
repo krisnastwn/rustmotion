@@ -1,7 +1,7 @@
-//! Studio: preview interaktif di browser (`<bin> studio`).
+//! Studio: interactive browser preview (`<bin> studio`).
 //!
-//! Server HTTP kecil berbasis `std::net` — tanpa dependensi tambahan.
-//! Frame dirender sesuai permintaan sebagai PNG; audio dialirkan apa adanya.
+//! A small HTTP server built on `std::net` — no extra dependencies.
+//! Frames are rendered on demand as PNG; audio is streamed as-is.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -16,9 +16,9 @@ use crate::project::{Composition, Project, PropKind, RenderOptions};
 
 const PAGE: &str = include_str!("studio.html");
 
-/// Env var: proses ini adalah anak dari supervisor hot-reload.
+/// Env var: this process is a child of the hot-reload supervisor.
 pub const CHILD_ENV: &str = "RUSTMOTION_STUDIO_CHILD";
-/// Env var: path file status build yang ditulis supervisor.
+/// Env var: path of the build status file written by the supervisor.
 pub const STATUS_ENV: &str = "RUSTMOTION_STUDIO_STATUS";
 
 fn server_id() -> u128 {
@@ -26,10 +26,10 @@ fn server_id() -> u128 {
     *ID.get_or_init(|| SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0))
 }
 
-/// Jalankan server Studio (memblok).
+/// Run the Studio server (blocks).
 pub fn serve(project: &Project, port: u16) -> Result<(), String> {
     server_id();
-    // Saat hot-reload, proses lama mungkin belum melepas port: coba beberapa kali.
+    // During hot reload the old process may not have released the port yet: retry a few times.
     let mut tries = 0;
     let listener = loop {
         match TcpListener::bind(("127.0.0.1", port)) {
@@ -39,11 +39,11 @@ pub fn serve(project: &Project, port: u16) -> Result<(), String> {
                 let _ = e;
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(e) => return Err(format!("gagal membuka port {port}: {e}")),
+            Err(e) => return Err(format!("failed to open port {port}: {e}")),
         }
     };
     if std::env::var_os(CHILD_ENV).is_none() {
-        println!("rustmotion studio → http://localhost:{port}  (Ctrl+C untuk berhenti)");
+        println!("rustmotion studio → http://localhost:{port}  (Ctrl+C to stop)");
     }
     std::thread::scope(|s| {
         for stream in listener.incoming().flatten() {
@@ -169,7 +169,7 @@ fn schema_json(c: &Composition) -> String {
     format!("[{}]", items.join(","))
 }
 
-/// JSON satu komposisi dengan metadata hasil `resolve(props)`.
+/// JSON for one composition with the metadata from `resolve(props)`.
 fn comp_json(orig: &Composition, overrides: &HashMap<String, String>) -> String {
     let (c, error) = match orig.resolve(overrides) {
         Ok((c, _)) => (c, None),
@@ -180,7 +180,7 @@ fn comp_json(orig: &Composition, overrides: &HashMap<String, String>) -> String 
         .iter()
         .map(|a| {
             let end = a.audible_end(c.duration, c.fps);
-            // Volume per frame (termasuk volume_fn) agar preview sama dengan hasil render.
+            // Per-frame volume (including volume_fn) so the preview matches the render.
             let vols: Vec<String> = (0..(end - a.from).max(0)).map(|f| format!("{:.4}", a.volume_at(f))).collect();
             format!(
                 "{{\"path\":{},\"from\":{},\"end\":{},\"trimStart\":{},\"fadeIn\":{},\"fadeOut\":{},\"loop\":{},\"volumes\":[{}]}}",
@@ -230,7 +230,7 @@ fn timeline_json(c: &Composition, overrides: &HashMap<String, String>) -> Result
     Ok(format!("[{}]", rows.join(",")))
 }
 
-// ----------------------------------------------------------------------------
+// Background render jobs
 // Job render di background
 // ----------------------------------------------------------------------------
 
@@ -266,12 +266,12 @@ fn job_json(id: u64, j: &Job) -> String {
     )
 }
 
-/// Mulai render di thread terpisah; kembalikan id job.
+/// Start a render on a separate thread; returns the job id.
 fn start_job(orig: &Composition, fmt: &str, overrides: HashMap<String, String>) -> Result<u64, String> {
     static NEXT: OnceLock<Mutex<u64>> = OnceLock::new();
-    // Resolve dulu supaya error props langsung dilaporkan.
+    // Resolve first so props errors are reported immediately.
     let (c, _) = orig.resolve(&overrides)?;
-    // PNG = deretan gambar di folder out/<id>/.
+    // PNG = a sequence of images in the folder out/<id>/.
     let out = if fmt == "png" { format!("out/{}/", c.id) } else { format!("out/{}.{fmt}", c.id) };
     std::fs::create_dir_all("out").map_err(|e| e.to_string())?;
     let id = {
@@ -305,7 +305,7 @@ fn start_job(orig: &Composition, fmt: &str, overrides: HashMap<String, String>) 
                 }
                 Err(_) if j.cancel.load(Ordering::Relaxed) => {
                     j.state = "cancelled";
-                    // Hapus file video setengah jadi (deretan PNG dibiarkan).
+                    // Delete the half-written video file (PNG sequences are left alone).
                     if Path::new(&j.output).is_file() {
                         let _ = std::fs::remove_file(&j.output);
                     }
@@ -320,14 +320,14 @@ fn start_job(orig: &Composition, fmt: &str, overrides: HashMap<String, String>) 
     Ok(id)
 }
 
-/// Props dari query `p.<key>=<value>`.
+/// Props from the query `p.<key>=<value>`.
 fn props_from(q: &HashMap<String, String>) -> HashMap<String, String> {
     q.iter().filter_map(|(k, v)| k.strip_prefix("p.").map(|k| (k.to_string(), v.clone()))).collect()
 }
 
 fn find<'a>(p: &'a Project, q: &HashMap<String, String>) -> Result<&'a Composition, String> {
     let id = q.get("comp").ok_or("parameter comp wajib")?;
-    p.get(id).ok_or_else(|| format!("komposisi '{id}' tidak ada"))
+    p.get(id).ok_or_else(|| format!("composition '{id}' does not exist"))
 }
 
 fn mime(path: &str) -> &'static str {
@@ -393,13 +393,13 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
             };
             let i: usize = req.query.get("i").and_then(|f| f.parse().ok()).unwrap_or(usize::MAX);
             let c = c.resolve(&props_from(&req.query)).map(|r| r.0).unwrap_or_else(|_| c.clone());
-            let Some(a) = c.audio.get(i) else { return err(&mut stream, "404 Not Found", "track tidak ada".into()) };
+            let Some(a) = c.audio.get(i) else { return err(&mut stream, "404 Not Found", "track does not exist".into()) };
             let data = match std::fs::read(&a.path) {
                 Ok(d) => d,
                 Err(e) => return err(&mut stream, "404 Not Found", e.to_string()),
             };
             let ct = mime(&a.path);
-            // Dukungan Range agar browser bisa seek.
+            // Range support so the browser can seek.
             if let Some(r) = req.headers.get("range").and_then(|r| r.strip_prefix("bytes=")) {
                 let (s, e) = r.split_once('-').unwrap_or((r, ""));
                 let len = data.len();
@@ -436,25 +436,25 @@ fn handle(project: &Project, mut stream: TcpStream) -> std::io::Result<()> {
                     j.cancel.store(true, Ordering::Relaxed);
                     respond(&mut stream, "200 OK", "application/json", "", b"{\"ok\":true}")
                 }
-                None => err(&mut stream, "404 Not Found", "job tidak ada".into()),
+                None => err(&mut stream, "404 Not Found", "job does not exist".into()),
             }
         }
-        _ => err(&mut stream, "404 Not Found", "tidak ditemukan".into()),
+        _ => err(&mut stream, "404 Not Found", "not found".into()),
     }
 }
 
 // ----------------------------------------------------------------------------
-// Hot reload: supervisor yang memantau file, menjalankan `cargo build`,
-// lalu memulai ulang server Studio dengan binary baru.
+// Hot reload: a supervisor that watches files, runs `cargo build`,
+// then restarts the Studio server with the new binary.
 // ----------------------------------------------------------------------------
 
-/// Tebak perintah `cargo build` dari lokasi binary (target/<profil>/[examples/]<nama>).
+/// Guess the `cargo build` command from the binary's location (target/<profile>/[examples/]<name>).
 pub fn infer_build_command(exe: &Path) -> Option<Vec<String>> {
     let name = exe.file_stem()?.to_str()?.to_string();
     let parent = exe.parent()?;
     let (is_example, profile_dir) = if parent.file_name()? == "examples" { (true, parent.parent()?) } else { (false, parent) };
     let profile = profile_dir.file_name()?.to_str()?.to_string();
-    // Pastikan memang di bawah folder target/.
+    // Make sure it really is under the target/ folder.
     if !profile_dir.ancestors().any(|a| a.file_name().is_some_and(|n| n == "target")) {
         return None;
     }
@@ -472,7 +472,7 @@ fn json_status(state: &str, message: &str) -> String {
     format!("{{\"state\":{},\"message\":{}}}", json_str(state), json_str(message))
 }
 
-/// Ambil snapshot waktu modifikasi semua file sumber yang dipantau.
+/// Take a snapshot of the modification times of all watched source files.
 fn snapshot(roots: &[PathBuf]) -> Vec<(PathBuf, SystemTime)> {
     fn walk(p: &Path, out: &mut Vec<(PathBuf, SystemTime)>) {
         let Ok(meta) = std::fs::metadata(p) else { return };
@@ -498,7 +498,7 @@ fn snapshot(roots: &[PathBuf]) -> Vec<(PathBuf, SystemTime)> {
     out
 }
 
-/// Jalankan Studio dengan hot reload. Memblok.
+/// Run Studio with hot reload. Blocks.
 pub fn supervise(port: u16, build: Vec<String>, watch: Vec<PathBuf>) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let status = std::env::temp_dir().join(format!("rustmotion-studio-{}.json", std::process::id()));
@@ -513,23 +513,23 @@ pub fn supervise(port: u16, build: Vec<String>, watch: Vec<PathBuf>) -> Result<(
             .env(STATUS_ENV, &status)
             .stdin(Stdio::null())
             .spawn()
-            .map_err(|e| format!("gagal memulai server: {e}"))
+            .map_err(|e| format!("failed to start the server: {e}"))
     };
     let mut child = spawn()?;
-    println!("rustmotion studio → http://localhost:{port}  (hot reload aktif, Ctrl+C untuk berhenti)");
+    println!("rustmotion studio → http://localhost:{port}  (hot reload on, Ctrl+C to stop)");
     println!("  memantau: {}", watch.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
     println!("  build   : {}", build.join(" "));
     let mut snap = snapshot(&watch);
     loop {
         std::thread::sleep(Duration::from_millis(400));
         if let Ok(Some(code)) = child.try_wait() {
-            eprintln!("  server berhenti ({code}); menunggu perubahan file untuk memulai ulang…");
+            eprintln!("  server stopped ({code}); waiting for a file change to restart…");
         }
         let now = snapshot(&watch);
         if now == snap {
             continue;
         }
-        // Debounce: tunggu editor selesai menyimpan.
+        // Debounce: wait for the editor to finish saving.
         std::thread::sleep(Duration::from_millis(200));
         snap = snapshot(&watch);
         println!("  perubahan terdeteksi → {}", build.join(" "));
@@ -542,16 +542,16 @@ pub fn supervise(port: u16, build: Vec<String>, watch: Vec<PathBuf>) -> Result<(
                 let _ = child.wait();
                 child = spawn()?;
                 write(json_status("ok", ""));
-                println!("  ✔ dimuat ulang ({:.1}s)", t0.elapsed().as_secs_f32());
+                println!("  ✔ reloaded ({:.1}s)", t0.elapsed().as_secs_f32());
             }
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr);
-                // Tampilkan blok error saja (tanpa baris "Compiling ...").
+                // Show only the error block (without the "Compiling ..." lines).
                 let msg: String = err.lines().filter(|l| !l.trim_start().starts_with("Compiling") && !l.trim_start().starts_with("Blocking")).collect::<Vec<_>>().join("\n");
-                eprintln!("  ✖ build gagal:\n{msg}");
+                eprintln!("  ✖ build failed:\n{msg}");
                 write(json_status("error", &msg));
             }
-            Err(e) => write(json_status("error", &format!("gagal menjalankan {}: {e}", build[0]))),
+            Err(e) => write(json_status("error", &format!("failed to run {}: {e}", build[0]))),
         }
     }
 }

@@ -1,28 +1,28 @@
-//! Data audio untuk visualisasi (mirip `@remotion/media-utils`):
-//! spektrum frekuensi per frame, waveform, dan level volume (RMS).
+//! Audio data for visualisation (like `@remotion/media-utils`):
+//! per-frame frequency spectrum, waveform, and volume level (RMS).
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Sampel audio mono yang sudah di-decode. Murah di-clone.
+/// Decoded mono audio samples. Cheap to clone.
 #[derive(Clone)]
 pub struct AudioData {
     samples: Arc<Vec<f32>>,
     sample_rate: u32,
 }
 
-/// Opsi untuk [`AudioData::spectrum`].
+/// Options for [`AudioData::spectrum`].
 #[derive(Clone, Copy, Debug)]
 pub struct SpectrumOptions {
-    /// Jumlah batang (bar) yang dihasilkan.
+    /// Number of bars produced.
     pub bars: usize,
     pub min_freq: f32,
     pub max_freq: f32,
-    /// Rentang desibel yang dipetakan ke 0..1.
+    /// Decibel range mapped to 0..1.
     pub min_db: f32,
     pub max_db: f32,
-    /// Rata-rata dengan frame sebelum & sesudahnya agar tidak berkedip.
+    /// Average with the previous & next frames to avoid flicker.
     pub smoothing: bool,
 }
 
@@ -39,7 +39,7 @@ impl SpectrumOptions {
 }
 
 impl AudioData {
-    /// Decode file audio/video apa pun yang bisa dibaca ffmpeg (hasil di-cache per path).
+    /// Decode any audio/video file ffmpeg can read (results cached per path).
     pub fn load(path: impl AsRef<str>) -> Result<Self, String> {
         static CACHE: OnceLock<Mutex<HashMap<String, AudioData>>> = OnceLock::new();
         let path = path.as_ref();
@@ -52,9 +52,9 @@ impl AudioData {
             .args(["-v", "error", "-i", path, "-vn", "-ac", "1", "-ar", &sr.to_string(), "-f", "f32le", "-"])
             .stdin(Stdio::null())
             .output()
-            .map_err(|e| format!("gagal menjalankan ffmpeg: {e}"))?;
+            .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
         if !out.status.success() {
-            return Err(format!("gagal decode audio {path}: {}", String::from_utf8_lossy(&out.stderr)));
+            return Err(format!("failed to decode audio {path}: {}", String::from_utf8_lossy(&out.stderr)));
         }
         let samples: Vec<f32> = out.stdout.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         let d = AudioData { samples: Arc::new(samples), sample_rate: sr };
@@ -62,7 +62,7 @@ impl AudioData {
         Ok(d)
     }
 
-    /// Buat dari sampel mentah (mono, -1..1).
+    /// Build from raw samples (mono, -1..1).
     pub fn from_samples(samples: Vec<f32>, sample_rate: u32) -> Self {
         Self { samples: Arc::new(samples), sample_rate }
     }
@@ -73,7 +73,7 @@ impl AudioData {
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
-    /// Durasi dalam detik.
+    /// Duration in seconds.
     pub fn duration(&self) -> f32 {
         self.samples.len() as f32 / self.sample_rate as f32
     }
@@ -86,16 +86,16 @@ impl AudioData {
         }
     }
 
-    /// Level volume (RMS) 0..1 di sekitar `frame` — cocok untuk animasi "berdenyut".
+    /// Volume level (RMS) 0..1 around `frame` — handy for "pulsing" animations.
     pub fn volume(&self, frame: i64, fps: f32) -> f32 {
         let center = (frame as f32 / fps * self.sample_rate as f32) as i64;
-        let half = (self.sample_rate as f32 / fps) as i64; // jendela ±1 frame
+        let half = (self.sample_rate as f32 / fps) as i64; // window of ±1 frame
         let n = (2 * half).max(1);
         let sum: f32 = (center - half..center + half).map(|i| self.sample(i).powi(2)).sum();
         ((sum / n as f32).sqrt() * std::f32::consts::SQRT_2).min(1.0)
     }
 
-    /// Bentuk gelombang: `points` nilai -1..1 dalam jendela `window_secs` yang berpusat di `frame`.
+    /// Waveform: `points` values in -1..1 within a `window_secs` window centred on `frame`.
     pub fn waveform(&self, frame: i64, fps: f32, points: usize, window_secs: f32) -> Vec<f32> {
         let center = frame as f32 / fps * self.sample_rate as f32;
         let span = window_secs * self.sample_rate as f32;
@@ -103,7 +103,7 @@ impl AudioData {
         let per = span / points.max(1) as f32;
         (0..points)
             .map(|p| {
-                // Ambil nilai dengan magnitudo terbesar per segmen (seperti peak meter).
+                // Take the value with the largest magnitude per segment (like a peak meter).
                 let a = (start + p as f32 * per) as i64;
                 let b = (start + (p + 1) as f32 * per) as i64;
                 let step = ((b - a) / 32).max(1);
@@ -112,8 +112,8 @@ impl AudioData {
             .collect()
     }
 
-    /// Spektrum frekuensi di `frame`: `opts.bars` nilai 0..1, frekuensi rendah lebih dulu
-    /// (seperti `visualizeAudio()` di Remotion). Bar dibagi secara logaritmik.
+    /// Frequency spectrum at `frame`: `opts.bars` values in 0..1, low frequencies first
+    /// (like `visualizeAudio()` in Remotion). Bars are spaced logarithmically.
     pub fn spectrum(&self, frame: i64, fps: f32, opts: SpectrumOptions) -> Vec<f32> {
         if opts.smoothing {
             let a = self.spectrum_raw(frame - 1, fps, &opts);
@@ -136,7 +136,7 @@ impl AudioData {
             .collect();
         let mut im = vec![0.0f32; n];
         fft(&mut re, &mut im);
-        // Amplitudo: sinus berpuncak A → |X| ≈ A·N/4 (gain koheren Hann = 0,5).
+        // Amplitude: a sine with peak A → |X| ≈ A·N/4 (Hann coherent gain = 0.5).
         let mag: Vec<f32> = (0..n / 2).map(|k| (re[k] * re[k] + im[k] * im[k]).sqrt() * 4.0 / n as f32).collect();
         let hz_per_bin = self.sample_rate as f32 / n as f32;
         let (lo, hi) = (o.min_freq.max(hz_per_bin).ln(), o.max_freq.min(self.sample_rate as f32 / 2.0).ln());
@@ -154,7 +154,7 @@ impl AudioData {
     }
 }
 
-/// FFT radix-2 in-place (panjang harus pangkat dua).
+/// In-place radix-2 FFT (length must be a power of two).
 fn fft(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     let mut j = 0;
@@ -208,7 +208,7 @@ mod tests {
         let opts = SpectrumOptions { bars: 24, smoothing: false, ..Default::default() };
         let s = d.spectrum(15, 30.0, opts);
         let peak = s.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
-        // Bar yang memuat 440 Hz pada skala log 40..12000 Hz.
+        // The bar that contains 440 Hz on a log scale of 40..12000 Hz.
         let expected = (((440f32).ln() - 40f32.ln()) / (12000f32.ln() - 40f32.ln()) * 24.0) as usize;
         assert_eq!(peak, expected, "{s:?}");
         assert!(s[peak] > 0.8);

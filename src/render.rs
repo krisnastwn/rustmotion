@@ -1,4 +1,4 @@
-//! Rasterisasi pohon node ke `Pixmap` dengan tiny-skia.
+//! Rasterising the node tree into a `Pixmap` with tiny-skia.
 
 use tiny_skia::{
     FillRule, GradientStop, LineCap, LineJoin, LinearGradient, PathBuilder, Pixmap, PixmapPaint,
@@ -107,7 +107,7 @@ pub(crate) fn shape_path(s: &Shape) -> Option<tiny_skia::Path> {
     }
 }
 
-/// Gambar `node` ke `pm`.
+/// Draw `node` onto `pm`.
 pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx) {
     if opacity <= 0.0 {
         return;
@@ -117,8 +117,8 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
         Node::Group { children, transform, opacity: o } => {
             let ts = ts.pre_concat(*transform);
             let total = opacity * o;
-            // Opacity grup yang benar: elemen yang tumpang-tindih digabung dulu di layer,
-            // baru layer-nya dibuat transparan. Untuk satu elemen cukup kalikan alpha.
+            // Correct group opacity: overlapping elements are first merged in a layer,
+            // and only then is the layer made transparent. For a single element, just multiply the alpha.
             if total < 1.0 && leaf_count(children, 2) > 1 {
                 let b = children.iter().filter_map(|c| bounds(c, ts, ctx)).reduce(union);
                 if let Some(b) = b {
@@ -188,7 +188,7 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
         }
         Node::Effect { child, effect } => {
             let Some(b) = bounds(child, ts, ctx) else { return };
-            // Skala efek mengikuti transform (agar blur ikut membesar saat di-scale).
+            // The effect scale follows the transform (so blur grows when scaled).
             let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
             match *effect {
                 Effect::Blur(sigma) => {
@@ -203,14 +203,14 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
                     let sigma = blur * k;
                     let margin = (sigma * 3.0).ceil();
                     let (ox, oy) = (ts.sx * dx + ts.kx * dy, ts.ky * dx + ts.sy * dy);
-                    // Layer mencakup konten + bayangan yang tergeser.
+                    // The layer covers the content + the offset shadow.
                     let area = union(outset(b, margin), outset(translate_rect(b, ox, oy), margin));
                     with_layer(pm, area, margin, 1.0, |layer, off| {
                         draw(child, layer, off.pre_concat(ts), opacity, ctx);
                         let mut sh = layer.clone();
                         tint(&mut sh, color);
                         gaussian_blur(&mut sh, sigma);
-                        // Bayangan di bawah konten: gambar konten di atas bayangan.
+                        // Shadow under the content: draw the content on top of the shadow.
                         let content = layer.clone();
                         layer.fill(tiny_skia::Color::TRANSPARENT);
                         layer.draw_pixmap(0, 0, sh.as_ref(), &PixmapPaint::default(), Transform::from_translate(ox, oy), None);
@@ -229,7 +229,7 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
                     });
                 }
                 Effect::Rotate3d(r) => {
-                    // Render datar ke layer, lalu "tempel" ke segi empat hasil proyeksi 3D.
+                    // Render flat into a layer, then "paste" it onto the projected 3D quad.
                     let (l, t) = (b.left().floor(), b.top().floor());
                     let (w, h) = ((b.right().ceil() - l).max(1.0), (b.bottom().ceil() - t).max(1.0));
                     let Some(layer_rect) = Rect::from_xywh(l, t, w, h) else { return };
@@ -275,14 +275,14 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
 }
 
 // ----------------------------------------------------------------------------
-// Bounding box & layer
+// Bounding boxes & layers
 // ----------------------------------------------------------------------------
 
 fn union(a: Rect, b: Rect) -> Rect {
     Rect::from_ltrb(a.left().min(b.left()), a.top().min(b.top()), a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a)
 }
 
-/// Proyeksikan titik perangkat (x, y) dengan rotasi 3D yang titik asalnya di koordinat lokal.
+/// Project a device point (x, y) with a 3D rotation whose origin is in local coordinates.
 fn project_point(r: &Rotate3d, x: f32, y: f32, ts: Transform) -> Option<(f32, f32)> {
     let ox = ts.sx * r.cx + ts.kx * r.cy + ts.tx;
     let oy = ts.ky * r.cx + ts.sy * r.cy + ts.ty;
@@ -291,7 +291,7 @@ fn project_point(r: &Rotate3d, x: f32, y: f32, ts: Transform) -> Option<(f32, f3
     scaled.project(x, y, ox, oy, r.perspective * k)
 }
 
-/// Sudut-sudut `b` setelah proyeksi (kiri-atas, kanan-atas, kanan-bawah, kiri-bawah).
+/// The corners of `b` after projection (top-left, top-right, bottom-right, bottom-left).
 fn project_rect(r: &Rotate3d, b: Rect, ts: Transform) -> Option<[(f32, f32); 4]> {
     Some([
         project_point(r, b.left(), b.top(), ts)?,
@@ -315,7 +315,7 @@ fn translate_rect(r: Rect, dx: f32, dy: f32) -> Rect {
 
 fn path_bounds(p: tiny_skia::Path, ts: Transform) -> Option<Rect> {
     let b = p.transform(ts)?.bounds();
-    // Rect setipis 0 (mis. garis lurus) tetap diberi luas minimal.
+    // A zero-thickness rect (e.g. a straight line) still gets a minimum area.
     Rect::from_ltrb(b.left(), b.top(), b.right().max(b.left() + 1.0), b.bottom().max(b.top() + 1.0))
 }
 
@@ -323,7 +323,7 @@ fn rect_bounds(x: f32, y: f32, w: f32, h: f32, ts: Transform) -> Option<Rect> {
     path_bounds(PathBuilder::from_rect(Rect::from_xywh(x, y, w, h)?), ts)
 }
 
-/// Kotak pembatas node dalam koordinat perangkat (piksel kanvas).
+/// Bounding box of a node in device coordinates (canvas pixels).
 pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
     match node {
         Node::Empty => None,
@@ -384,7 +384,7 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
     }
 }
 
-/// Hitung elemen yang digambar (berhenti di `cap`).
+/// Count drawn elements (stops at `cap`).
 fn leaf_count(children: &[Node], cap: usize) -> usize {
     let mut n = 0;
     for c in children {
@@ -402,8 +402,8 @@ fn leaf_count(children: &[Node], cap: usize) -> usize {
     n
 }
 
-/// Render ke layer seluas `area` (dipotong ke kanvas + `margin`), lalu komposit dengan `opacity`.
-/// Closure menerima layer dan transform offset (perangkat → layer).
+/// Render into a layer covering `area` (clipped to the canvas + `margin`), then composite with `opacity`.
+/// The closure receives the layer and an offset transform (device → layer).
 fn with_layer(pm: &mut Pixmap, area: Rect, margin: f32, opacity: f32, f: impl FnOnce(&mut Pixmap, Transform)) {
     with_layer_blend(pm, area, margin, opacity, tiny_skia::BlendMode::SourceOver, f)
 }
@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn group_opacity_does_not_double_overlaps() {
-        // Dua kotak merah bertumpuk dalam grup 50%: area tumpang-tindih harus sama dengan area tunggal.
+        // Two overlapping red boxes in a 50% group: the overlap must equal the single area.
         let n = group([rect(10.0, 10.0, 50.0, 50.0).fill(Color::rgb(255, 0, 0)), rect(30.0, 30.0, 50.0, 50.0).fill(Color::rgb(255, 0, 0))]).opacity(0.5);
         let mut pm = Pixmap::new(100, 100).unwrap();
         draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
@@ -471,8 +471,8 @@ mod tests {
         let mut pm = Pixmap::new(100, 100).unwrap();
         draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
         assert_eq!(px(&pm, 50, 50)[3], 255);
-        assert_eq!(px(&pm, 10, 10)[3], 0, "di luar clip");
-        assert_eq!(px(&pm, 21, 21)[3], 0, "sudut membulat terpotong");
+        assert_eq!(px(&pm, 10, 10)[3], 0, "outside the clip");
+        assert_eq!(px(&pm, 21, 21)[3], 0, "rounded corner is clipped");
         let inv = rect(0.0, 0.0, 100.0, 100.0).fill(Color::rgb(0, 200, 0)).mask_inverted(crate::node::circle(50.0, 50.0, 20.0));
         let mut pm = Pixmap::new(100, 100).unwrap();
         draw(&inv, &mut pm, Transform::identity(), 1.0, &ctx());
@@ -488,7 +488,7 @@ mod tests {
         draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
         let p = px(&pm, 5, 5);
         assert!(p[0] == p[1] && p[1] == p[2] && (50..=56).contains(&p[0]), "{p:?}");
-        // multiply: putih × merah = merah; biru × merah = hitam
+        // multiply: white × red = red; blue × red = black
         let mut pm = Pixmap::new(10, 10).unwrap();
         pm.fill(tiny_skia::Color::from_rgba8(0, 0, 255, 255));
         draw(&rect(0.0, 0.0, 10.0, 10.0).fill(Color::rgb(255, 0, 0)).blend(tiny_skia::BlendMode::Multiply), &mut pm, Transform::identity(), 1.0, &ctx());
@@ -511,7 +511,7 @@ mod tests {
         draw(&n, &mut pm, Transform::identity(), 1.0, &c);
         assert_eq!(seen.load(Ordering::SeqCst), 2);
         seen.store(-1, Ordering::SeqCst);
-        c.frame = 9; // melewati 2 kali ulang
+        c.frame = 9; // past 2 repeats
         draw(&n, &mut pm, Transform::identity(), 1.0, &c);
         assert_eq!(seen.load(Ordering::SeqCst), -1);
         let s3 = seen.clone();
@@ -528,9 +528,9 @@ mod tests {
         let n = rect(40.0, 40.0, 20.0, 20.0).fill(Color::rgb(0, 0, 255)).shadow(Color::BLACK, 2.0, 10.0, 10.0);
         let mut pm = Pixmap::new(100, 100).unwrap();
         draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
-        assert_eq!(px(&pm, 50, 50), [0, 0, 255, 255], "konten di atas bayangan");
-        assert!(px(&pm, 65, 65)[3] > 100, "bayangan tergeser muncul");
-        assert_eq!(px(&pm, 5, 5)[3], 0, "di luar area tetap kosong");
+        assert_eq!(px(&pm, 50, 50), [0, 0, 255, 255], "content above the shadow");
+        assert!(px(&pm, 65, 65)[3] > 100, "the offset shadow shows up");
+        assert_eq!(px(&pm, 5, 5)[3], 0, "outside the area stays empty");
         let b = bounds(&n, Transform::identity(), &ctx()).unwrap();
         assert!(b.left() >= 30.0 && b.right() <= 85.0, "{b:?}");
     }

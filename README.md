@@ -1,8 +1,8 @@
 # rustmotion 🎬
 
-Bikin video **secara programatik dengan Rust**, terinspirasi [Remotion](https://remotion.dev).
-Setiap frame adalah fungsi murni `Fn(&Ctx) -> Node`: baca nomor frame, kembalikan scene.
-Frame dirender paralel (rayon + tiny-skia) lalu di-encode oleh **ffmpeg**.
+Make videos **programmatically with Rust**, inspired by [Remotion](https://remotion.dev).
+Every frame is a pure function `Fn(&Ctx) -> Node`: read the frame number, return a scene.
+Frames are rendered in parallel (rayon + tiny-skia) and then encoded by **ffmpeg**.
 
 | Remotion (React)                       | rustmotion (Rust)                                   |
 |----------------------------------------|-----------------------------------------------------|
@@ -14,9 +14,9 @@ Frame dirender paralel (rayon + tiny-skia) lalu di-encode oleh **ffmpeg**.
 | `<Series>`                             | `Series::new().then(dur, …).then(dur, …).build()`   |
 | `<AbsoluteFill>`                       | `fill_frame(ctx, paint)`                            |
 | `<Img>`                                | `image(&load_png("a.png")?, x, y, w, h)`            |
-| input props + skema Zod                | `.prop("k", "teks")`, `.prop_number(..)`, `.prop_color(..)`, `.prop_select(..)`, `.prop_bool(..)` + `--prop k=v` → `ctx.prop_f32("k")`, `ctx.prop_color(..)`, … |
-| `calculateMetadata()`                  | `.calculate_metadata(\|mut m\| { m.duration = m.seconds(m.prop_f32("detik")); m })` |
-| `@remotion/shapes`                     | `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse` (+ `.radius(r)` untuk sudut bulat) |
+| input props + Zod schema               | `.prop("k", "text")`, `.prop_number(..)`, `.prop_color(..)`, `.prop_select(..)`, `.prop_bool(..)` + `--prop k=v` → `ctx.prop_f32("k")`, `ctx.prop_color(..)`, … |
+| `calculateMetadata()`                  | `.calculate_metadata(\|mut m\| { m.duration = m.seconds(m.prop_f32("seconds")); m })` |
+| `@remotion/shapes`                     | `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse` (+ `.radius(r)` for rounded corners) |
 | `@remotion/paths`                      | `svg_path("M0 0 L…")`, `.evolve(t)`, `.trim(a, b)`, `PathMeasure` (`length`, `point_at`), `interpolate_path(a, b, t)` |
 | `@remotion/captions`, SRT              | `captions::load("a.srt")` (SRT/VTT/JSON), `caption_pages`, `tiktok_pages`, `captions_at(..)`, `subtitle_at(..)` |
 | `npx remotion render` / `still`        | `cargo run -- render <id>` / `still <id> --frame N` |
@@ -24,52 +24,52 @@ Frame dirender paralel (rayon + tiny-skia) lalu di-encode oleh **ffmpeg**.
 | `<Audio>`                              | `.audio(Audio::new("a.mp3").from(30).volume(0.8).fade_out(1.0))` |
 | `<OffthreadVideo>`                     | `video(&Video::open("a.mp4")?, x, y, w, h).start_from(60)` |
 | CSS `filter: blur()` / `drop-shadow()` | `.blur(8.0)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` |
-| CSS `filter` warna, `mix-blend-mode`   | `.grayscale(1.0) .sepia() .hue_rotate(deg) .brightness() .contrast() .saturate() .invert()`, `.blend(BlendMode::Screen)` |
+| CSS colour `filter`, `mix-blend-mode`  | `.grayscale(1.0) .sepia() .hue_rotate(deg) .brightness() .contrast() .saturate() .invert()`, `.blend(BlendMode::Screen)` |
 | `overflow: hidden`, `clip-path`, mask  | `.clip_rect(x, y, w, h, radius)`, `.clip_circle(..)`, `.clip_path(..)`, `.mask(node)`, `.mask_inverted(node)` |
 | `<TransitionSeries>` (`@remotion/transitions`) | `TransitionSeries::new().then(..).transition(Presentation::slide_from_right(), 20).then(..)` |
-| `<Loop>`, `<Freeze>`                   | `loop_sequence(durasi, Some(kali), \|ctx\| ..)`, `freeze(frame, \|ctx\| ..)` |
-| `interpolateColors()`                  | `interpolate_colors(x, &[0.0, 30.0], &[warna1, warna2])` |
+| `<Loop>`, `<Freeze>`                   | `loop_sequence(duration, Some(times), \|ctx\| ..)`, `freeze(frame, \|ctx\| ..)` |
+| `interpolateColors()`                  | `interpolate_colors(x, &[0.0, 30.0], &[color1, color2])` |
 | `random(seed)`, `@remotion/noise`      | `random("seed")`, `random_range(seed, a, b)`, `noise2d(seed, x, y)`, `noise3d(seed, x, y, z)` |
 | `visualizeAudio()`, waveform           | `AudioData::load(path)?.spectrum(frame, fps, SpectrumOptions::bars(32))`, `.waveform(..)`, `.volume(..)` |
-| `fitText()`, `measureText()`, word wrap| `.fit(lebar)`, `.fit_max(lebar, maks)`, `.wrap(lebar)`, `font.measure_text(..)` |
+| `fitText()`, `measureText()`, word wrap| `.fit(width)`, `.fit_max(width, max)`, `.wrap(width)`, `font.measure_text(..)` |
 
-## Kebutuhan
+## Requirements
 - Rust 1.75+
-- `ffmpeg` di `PATH` (untuk render video; `still` tidak butuh ffmpeg)
+- `ffmpeg` on your `PATH` (for rendering video; `still` doesn't need ffmpeg)
 
-## Coba contoh
+## Try the examples
 
 ```bash
 cargo run --release --example showcase -- list
 cargo run --release --example showcase -- render Intro out/intro.mp4
 cargo run --release --example showcase -- render Intro out/intro.gif --frames 0-99
 cargo run --release --example showcase -- still Intro --frame 150
-cargo run --release --example showcase -- render Counter --prop title="Pengunjung" --prop target=9876 --prop detik=6 --prop tema=laut
-cargo run --release --example showcase -- render Bentuk out/bentuk.mp4  # shapes, evolve path, morph
-cargo run --release --example showcase -- render Caption out/caption.mp4 # subtitle gaya TikTok + emoji
-cargo run --release --example showcase -- render Fitur out/fitur.mp4   # video + audio + blur + RTL
-cargo run --release --example showcase -- studio                       # preview di browser
+cargo run --release --example showcase -- render Counter --prop title="Visitors" --prop target=9876 --prop seconds=6 --prop theme=ocean
+cargo run --release --example showcase -- render Shapes out/shapes.mp4    # shapes, evolve path, morph
+cargo run --release --example showcase -- render Caption out/caption.mp4  # TikTok-style subtitles + emoji
+cargo run --release --example showcase -- render Features out/features.mp4 # video + audio + blur + RTL
+cargo run --release --example showcase -- studio                          # preview in the browser
 ```
 
-Contoh `showcase` membuat sendiri aset demo (video uji & musik) di `out/assets/` memakai ffmpeg.
+The `showcase` example creates its own demo assets (test video & music) in `out/assets/` using ffmpeg.
 
-## Format output
+## Output formats
 | Output | Codec | Alpha |
 |---|---|---|
-| `.mp4`, `.mkv` | H.264 (`--codec h265` untuk HEVC) | – |
-| `.mov` | ProRes 422 HQ; **ProRes 4444** bila latar transparan (`--codec prores4444`) | ✔ |
-| `.webm` | VP9 (`--codec vp8` juga bisa) | ✔ |
-| `.gif` | palet optimal | ✔ (1-bit) |
-| `folder/`, `x.png`, `x-%04d.png` | deretan PNG (nama = nomor frame) + `audio.wav` di folder yang sama (`--no-audio` untuk mematikan) | ✔ |
-| `.mp3`, `.m4a`, `.wav` | audio saja (campuran semua track) | – |
+| `.mp4`, `.mkv` | H.264 (`--codec h265` for HEVC) | – |
+| `.mov` | ProRes 422 HQ; **ProRes 4444** when the background is transparent (`--codec prores4444`) | ✔ |
+| `.webm` | VP9 (`--codec vp8` also works) | ✔ |
+| `.gif` | optimal palette | ✔ (1-bit) |
+| `folder/`, `x.png`, `x-%04d.png` | PNG sequence (name = frame number) + `audio.wav` in the same folder (`--no-audio` to disable) | ✔ |
+| `.mp3`, `.m4a`, `.wav` | audio only (mix of all tracks) | – |
 
-Render sebagian (`--frames A-B`) menghasilkan audio yang identik sampel-per-sampel dengan potongan
-render penuh: audio dicampur dengan timing asli komposisi (fade & `volume_fn` utuh), baru dipotong.
+A partial render (`--frames A-B`) produces audio that is sample-for-sample identical to a slice of the
+full render: audio is mixed with the composition's original timing (fades & `volume_fn` intact), then cut.
 
-Video transparan: `Composition::new(..).background(Color::TRANSPARENT)` lalu render ke `.mov`,
-`.webm`, atau PNG. Contoh: `render Overlay out/overlay.mov` (lower third untuk editor video).
+Transparent video: `Composition::new(..).background(Color::TRANSPARENT)` and then render to `.mov`,
+`.webm`, or PNG. Example: `render Overlay out/overlay.mov` (a lower third for video editors).
 
-## Contoh minimal
+## Minimal example
 
 ```rust
 use rustmotion::prelude::*;
@@ -83,7 +83,7 @@ fn main() {
             let o = interpolate_clamped(ctx.f(), &[60.0, 90.0], &[1.0, 0.0]);
             group([
                 fill_frame(ctx, Color::hex("#0f172a")),
-                text("Halo, Rust!", &font)
+                text("Hello, Rust!", &font)
                     .size(120.0)
                     .align(Align::Center)
                     .at(cx, cy - 70.0)
@@ -96,122 +96,123 @@ fn main() {
 ```
 
 ## Studio
-`<bin> studio [--port 3000]` membuka preview interaktif di browser:
-- daftar komposisi, play/pause real-time dengan prefetch frame, scrub timeline, loop, langkah per frame
-- audio diputar sinkron (termasuk fade & volume), track audio terlihat di timeline
-- **timeline Sequence**: setiap `Sequence` (termasuk `Series`/`TransitionSeries`, bertingkat) tampil
-  sebagai bar; beri nama dengan `.named("Intro")` atau `.then_named("Intro", 60, ..)`; klik untuk lompat
-- edit props dengan kontrol sesuai jenisnya (slider angka, pemilih warna, dropdown, checkbox);
-  `calculate_metadata` dihitung ulang sehingga durasi/ukuran ikut berubah; props tidak valid ditandai
-- pilih kualitas 25/50/100%
-- tombol **Render** (mp4/mov/webm/gif/PNG/mp3/wav) berjalan di background dengan **progress bar**,
-  fps, dan tombol **Batal**
-- pintasan: Spasi, ←/→ (Shift = 10 frame), Home/End, L (loop), M (mute)
+`<bin> studio [--port 3000]` opens an interactive preview in the browser:
+- composition list, real-time play/pause with frame prefetching, timeline scrubbing, loop, frame stepping
+- audio plays in sync (including fades & volume), audio tracks are shown on the timeline
+- **Sequence timeline**: every `Sequence` (including `Series`/`TransitionSeries`, nested) is shown
+  as a bar; name them with `.named("Intro")` or `.then_named("Intro", 60, ..)`; click to jump
+- edit props with controls matching their kind (number slider, colour picker, dropdown, checkbox);
+  `calculate_metadata` is recomputed so duration/size follow along; invalid props are flagged
+- pick a quality of 25/50/100%
+- the **Render** button (mp4/mov/webm/gif/PNG/mp3/wav) runs in the background with a **progress bar**,
+  fps, and a **Cancel** button
+- shortcuts: Space, ←/→ (Shift = 10 frames), Home/End, L (loop), M (mute)
 
-**Hot reload**: jalankan dari folder proyek; Studio memantau `src/`, `examples/`, `assets/`, dan
-`Cargo.toml`. Saat file disimpan, Studio menjalankan `cargo build` (perintahnya ditebak dari lokasi
-binary, mis. `cargo build --release --example showcase`), memulai ulang server, dan browser memuat
-ulang otomatis **tanpa kehilangan komposisi, frame, dan props** yang sedang dibuka. Jika build gagal,
-error compiler tampil di browser dan Studio tetap memakai versi terakhir yang berhasil.
-Opsi: `--no-watch` (matikan), `--build "cargo build --release --bin app"` (perintah kustom).
+**Hot reload**: run from the project folder; Studio watches `src/`, `examples/`, `assets/`, and
+`Cargo.toml`. When a file is saved, Studio runs `cargo build` (the command is guessed from the
+binary's location, e.g. `cargo build --release --example showcase`), restarts the server, and the
+browser reloads automatically **without losing the composition, frame, and props** that are open.
+If the build fails, the compiler error is shown in the browser and Studio keeps using the last
+version that built successfully.
+Options: `--no-watch` (disable), `--build "cargo build --release --bin app"` (custom command).
 
-Server HTTP-nya memakai `std::net` saja, tanpa dependensi tambahan.
+The HTTP server uses only `std::net`, with no extra dependencies.
 
 ## Audio
 ```rust
 Composition::new(...)
-    .audio(Audio::new("musik.mp3").volume(0.6).fade_in(1.0).fade_out(2.0).looped())
-    .audio(Audio::new("whoosh.wav").from(45))               // mulai di frame 45
-    .audio(Audio::new("narasi.wav").from(90).duration(120).trim_start(2.5))
-    // Kurva volume per frame (frame dihitung dari awal klip), mis. ducking saat narasi:
+    .audio(Audio::new("music.mp3").volume(0.6).fade_in(1.0).fade_out(2.0).looped())
+    .audio(Audio::new("whoosh.wav").from(45))               // starts at frame 45
+    .audio(Audio::new("narration.wav").from(90).duration(120).trim_start(2.5))
+    // Per-frame volume curve (frames counted from the clip start), e.g. ducking during narration:
     .audio(Audio::new("bgm.mp3").volume_fn(|f| interpolate_clamped(f as f32, &[80.0, 90.0, 210.0, 220.0], &[1.0, 0.2, 0.2, 1.0])))
 ```
-Kurva volume diinterpolasi linear 100×/detik (via `asendcmd` ffmpeg) agar tidak "berderak", dan
-preview di Studio memakai kurva yang sama. Klip yang lebih pendek dari durasinya ditampilkan sesuai
-panjang file aslinya (dibaca dengan ffprobe).
-Semua track dicampur ffmpeg (`amix`) dan dimuxing sebagai AAC (mp4) atau Opus (webm).
-Render parsial (`--frames A-B`) menggeser audio agar tetap sinkron. GIF tidak punya audio.
+The volume curve is linearly interpolated 100×/second (via ffmpeg's `asendcmd`) so it doesn't
+"crackle", and the Studio preview uses the same curve. Clips shorter than their duration are shown at
+the length of the original file (read with ffprobe).
+All tracks are mixed by ffmpeg (`amix`) and muxed as AAC (mp4) or Opus (webm).
+Partial renders (`--frames A-B`) shift the audio so it stays in sync. GIFs have no audio.
 
-## Video sebagai layer
+## Video as a layer
 ```rust
-let clip = Video::open("klip.mp4")?;          // diprobe dengan ffprobe
-video(&clip, 0.0, 0.0, 1280.0, 720.0)          // mengikuti ctx.frame
+let clip = Video::open("clip.mp4")?;          // probed with ffprobe
+video(&clip, 0.0, 0.0, 1280.0, 720.0)          // follows ctx.frame
     .start_from(30).playback_rate(1.5).looped()
 ```
-Frame di-decode streaming lewat ffmpeg dengan cache dan seek otomatis (akses acak di Studio tetap cepat).
-Taruh di dalam `sequence(...)` untuk menunda mulainya. Untuk suara klip, tambahkan `Audio::new("klip.mp4")`.
+Frames are decoded by streaming through ffmpeg with a cache and automatic seeking (random access in Studio stays fast).
+Put it inside `sequence(...)` to delay its start. For the clip's sound, add `Audio::new("clip.mp4")`.
 
-## Efek
-`.blur(sigma)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` — subtree dirender ke layer
-seukuran *bounding box*-nya saja (bukan seluruh kanvas), lalu diberi blur gaussian (3× box blur,
-diproses paralel; sigma besar dihitung pada resolusi diperkecil). Efek ikut ter-skala bersama
-transform dan bisa ditumpuk: `text(..).glow(orange, 10.0).blur(fokus)`.
+## Effects
+`.blur(sigma)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` — the subtree is rendered into a
+layer the size of its *bounding box* only (not the whole canvas), then given a gaussian blur (3× box blur,
+processed in parallel; large sigmas are computed at reduced resolution). Effects scale along with the
+transform and can be stacked: `text(..).glow(orange, 10.0).blur(focus)`.
 
-`.opacity()` pada grup berisi beberapa elemen memakai layer, sehingga bagian yang tumpang-tindih
-tidak "tembus" (sama seperti `opacity` CSS). Untuk satu elemen tetap memakai jalur cepat.
+`.opacity()` on a group with several elements uses a layer, so overlapping parts don't
+"show through" (just like CSS `opacity`). A single element still takes the fast path.
 
-## Teks
-Shaping memakai **rustybuzz** (port HarfBuzz): kerning, ligatur, huruf Arab tersambung, dan
-urutan bidi (RTL/LTR campuran) via **unicode-bidi**. Font punya rantai fallback:
-`Font::load("a.ttf")?.fallback(&Font::load("noto-arabic.ttf")?)`. `Font::system_sans` otomatis
-menambahkan fallback berjangkauan luas (DejaVu/Noto) bila ada.
+## Text
+Shaping uses **rustybuzz** (a HarfBuzz port): kerning, ligatures, joined Arabic letters, and
+bidi ordering (mixed RTL/LTR) via **unicode-bidi**. Fonts have a fallback chain:
+`Font::load("a.ttf")?.fallback(&Font::load("noto-arabic.ttf")?)`. `Font::system_sans` automatically
+adds a wide-coverage fallback (DejaVu/Noto) when available.
 
-### Emoji berwarna
-Emoji berwarna digambar langsung dari font emoji sistem (Noto Color Emoji / Apple Color Emoji
-sebagai bitmap CBDT/sbix, Segoe UI Emoji sebagai layer COLR). `Font::system_sans` menambahkannya
-otomatis; untuk font lain: `font.fallback(&Font::emoji()?)`. Urutan ZWJ (👨‍👩‍👧), bendera (🇮🇩),
-keycap (1️⃣), dan variation selector (❤️) ditangani lewat shaping.
+### Colour emoji
+Colour emoji are drawn directly from the system emoji font (Noto Color Emoji / Apple Color Emoji
+as CBDT/sbix bitmaps, Segoe UI Emoji as COLR layers). `Font::system_sans` adds it
+automatically; for other fonts: `font.fallback(&Font::emoji()?)`. ZWJ sequences (👨‍👩‍👧), flags (🇮🇩),
+keycaps (1️⃣), and variation selectors (❤️) are handled through shaping.
 
 ## Props & `calculate_metadata`
 ```rust
 Composition::new("Counter", 1080, 1080, 30.0, 120, |ctx| {
-    let target = ctx.prop_f32("target");      // angka
-    let warna = ctx.prop_color("warna");      // Color
-    let tema = ctx.prop_or("tema", "hutan");  // pilihan
-    let emoji = ctx.prop_bool("emoji");       // bool
+    let target = ctx.prop_f32("target");        // number
+    let color = ctx.prop_color("color");        // Color
+    let theme = ctx.prop_or("theme", "forest"); // choice
+    let emoji = ctx.prop_bool("emoji");         // bool
     // …
 })
-.prop("title", "Total Pengguna")
+.prop("title", "Total Users")
 .prop_number("target", 12345.0, Some(0.0), Some(1_000_000.0))
-.prop_number("detik", 4.0, Some(2.0), Some(10.0))
-.prop_color("warna", "#86efac")
-.prop_select("tema", "hutan", &["hutan", "laut", "senja"])
+.prop_number("seconds", 4.0, Some(2.0), Some(10.0))
+.prop_color("color", "#86efac")
+.prop_select("theme", "forest", &["forest", "ocean", "sunset"])
 .prop_bool("emoji", true)
-// Durasi, ukuran, fps, props, bahkan audio bisa dihitung dari props:
+// Duration, size, fps, props, even audio can be computed from props:
 .calculate_metadata(|mut m| {
-    m.duration = m.seconds(m.prop_f32("detik"));
+    m.duration = m.seconds(m.prop_f32("seconds"));
     m
 })
 ```
-Props divalidasi sebelum render (`--prop target=abc` → error yang jelas). `list` menampilkan skema
-props setiap komposisi. `Composition::resolve(&props)` memberi komposisi dengan metadata final.
+Props are validated before rendering (`--prop target=abc` → a clear error). `list` shows each
+composition's props schema. `Composition::resolve(&props)` returns the composition with its final metadata.
 
 ## Paths & shapes
 ```rust
-star(cx, cy, 5, 70.0, 30.0).radius(6.0).fill(oranye)          // bentuk siap pakai
-pie(cx, cy, 66.0, progres)                                     // juring / progress
-svg_path("M10 80 C 40 10, 65 10, 95 80 S 150 150, 180 80")     // path SVG lengkap (M L H V C S Q T A Z)
-    .no_fill().stroke(Color::WHITE, 4.0).evolve(t)             // "menggambar" garis
-let m = PathMeasure::new(&p);                                   // ukur path
-let pt = m.point_at_progress(t);                                // posisi + sudut (pt.angle)
-interpolate_path(&bintang, &hati, t)                           // morph antar bentuk
+star(cx, cy, 5, 70.0, 30.0).radius(6.0).fill(orange)          // ready-made shapes
+pie(cx, cy, 66.0, progress)                                    // pie slice / progress
+svg_path("M10 80 C 40 10, 65 10, 95 80 S 150 150, 180 80")     // full SVG paths (M L H V C S Q T A Z)
+    .no_fill().stroke(Color::WHITE, 4.0).evolve(t)             // "draw" the line
+let m = PathMeasure::new(&p);                                   // measure a path
+let pt = m.point_at_progress(t);                                // position + angle (pt.angle)
+interpolate_path(&star, &heart, t)                              // morph between shapes
 ```
 
-## Caption & subtitle
+## Captions & subtitles
 ```rust
 use rustmotion::captions::*;
-let caps = load("subtitle.srt")?;                  // juga .vtt dan JSON Caption[] Remotion/Whisper
-let pages = caption_pages(&caps, 3);               // maks 3 kata per halaman, per kalimat
-// atau, untuk timing per kata (Whisper): tiktok_pages(&words, 1200.0)
+let caps = load("subtitles.srt")?;                 // also .vtt and Remotion/Whisper Caption[] JSON
+let pages = caption_pages(&caps, 3);               // at most 3 words per page, per sentence
+// or, for per-word timing (Whisper): tiktok_pages(&words, 1200.0)
 let style = CaptionStyle { size: 76.0, highlight: Color::hex("#facc15"), ..Default::default() };
-// di dalam komponen:
-captions_at(&pages, ctx.time() as f64 * 1000.0, &font, &style, cx, cy)   // kata aktif disorot + pop
-subtitle_at(&caps, ms, &font, &style, cx, cy)                            // subtitle klasik
+// inside a component:
+captions_at(&pages, ctx.time() as f64 * 1000.0, &font, &style, cx, cy)   // active word highlighted + pop
+subtitle_at(&caps, ms, &font, &style, cx, cy)                            // classic subtitle
 ```
-`to_srt` / `to_vtt` untuk menulis balik; `split_words` membagi kalimat jadi kata dengan timing
-sebanding panjang kata.
+`to_srt` / `to_vtt` write them back out; `split_words` splits sentences into words with timing
+proportional to word length.
 
-## Transisi
+## Transitions
 ```rust
 let s = TransitionSeries::new()
     .then(80, scene_a)
@@ -219,64 +220,64 @@ let s = TransitionSeries::new()
     .then(80, scene_b)                                       // zoom, flip (3D), cube (3D), custom
     .transition_with(Presentation::wipe(Direction::FromLeft), 15, Easing::Linear)
     .then(60, scene_c);
-let total = s.total();  // 80 + 80 + 60 − 20 − 15 (transisi tumpang-tindih seperti Remotion)
+let total = s.total();  // 80 + 80 + 60 − 20 − 15 (transitions overlap, like Remotion)
 ```
 
 ## 3D
-`.rotate_3d(rx, ry, cx, cy)`, `.rotate_x_3d(..)`, `.rotate_y_3d(..)` memutar node dengan perspektif
-sungguhan (seperti CSS `perspective(1000px) rotateX() rotateY()`); `.transform_3d(Rotate3d { .. })`
-untuk mengatur jarak perspektif dan geser Z. Node dirender datar ke layer lalu dipetakan ke segi empat
-hasil proyeksi (homografi + sampling bilinear), jadi teks, video, dan efek ikut miring dengan benar.
-Transisi `flip` dan `cube(arah)` memakai mesin ini.
+`.rotate_3d(rx, ry, cx, cy)`, `.rotate_x_3d(..)`, `.rotate_y_3d(..)` rotate a node with real
+perspective (like CSS `perspective(1000px) rotateX() rotateY()`); `.transform_3d(Rotate3d { .. })`
+lets you set the perspective distance and Z shift. The node is rendered flat into a layer and then mapped onto the
+projected quad (homography + bilinear sampling), so text, video, and effects tilt correctly too.
+The `flip` and `cube(direction)` transitions use this engine.
 
-## Keacakan & noise
-`random(seed)` deterministik (hasil sama di setiap frame, thread, dan mesin). Seed bisa string, angka,
-atau tuple: `random(("partikel", i))`. `noise2d`/`noise3d` menghasilkan nilai halus −1..1;
-pakai `z = waktu` untuk gerak yang mengalir.
+## Randomness & noise
+`random(seed)` is deterministic (same result on every frame, thread, and machine). A seed can be a string, a number,
+or a tuple: `random(("particle", i))`. `noise2d`/`noise3d` produce smooth values in −1..1;
+use `z = time` for flowing motion.
 
-## Visualisasi audio
+## Audio visualisation
 ```rust
-let musik = AudioData::load("musik.mp3")?;            // decode sekali, di-cache
-let bars  = musik.spectrum(ctx.global_frame, ctx.fps, SpectrumOptions::bars(64)); // 0..1, frekuensi rendah dulu
-let level = musik.volume(ctx.global_frame, ctx.fps);  // RMS 0..1
-let wave  = musik.waveform(ctx.global_frame, ctx.fps, 160, 0.08);
+let music = AudioData::load("music.mp3")?;            // decoded once, cached
+let bars  = music.spectrum(ctx.global_frame, ctx.fps, SpectrumOptions::bars(64)); // 0..1, low frequencies first
+let level = music.volume(ctx.global_frame, ctx.fps);  // RMS 0..1
+let wave  = music.waveform(ctx.global_frame, ctx.fps, 160, 0.08);
 ```
-`ctx.global_frame` adalah frame absolut komposisi, sehingga tetap sinkron dengan musik walau
-dipakai di dalam `Sequence`/transisi.
+`ctx.global_frame` is the absolute frame in the composition, so it stays in sync with the music even
+when used inside a `Sequence`/transition.
 
-## Primitif
-- Bentuk: `rect` (+ `.radius`), `circle`, `line`, `polygon`, `arc`, `path`, `svg_path`, `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse`; `.trim(a, b)`, `.evolve(t)`
-- Teks: `text(s, &font)` + `.size .at .align .line_height .letter_spacing .max_chars` (efek mesin ketik), multi-baris dengan `\n`
+## Primitives
+- Shapes: `rect` (+ `.radius`), `circle`, `line`, `polygon`, `arc`, `path`, `svg_path`, `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse`; `.trim(a, b)`, `.evolve(t)`
+- Text: `text(s, &font)` + `.size .at .align .line_height .letter_spacing .max_chars` (typewriter effect), multi-line with `\n`
 - Paint: `Color` (`hex`, `with_alpha`, `mix`), `Paint::linear`, `Paint::radial`
-- Modifier (berlaku sesuai urutan panggil): `.fill .stroke .translate .scale_at .rotate_at .opacity .transform`
-- Video/efek: `video(..)`, `.start_from .playback_rate .looped`, `.blur .shadow .glow`, filter warna, `.blend`
+- Modifiers (applied in call order): `.fill .stroke .translate .scale_at .rotate_at .opacity .transform`
+- Video/effects: `video(..)`, `.start_from .playback_rate .looped`, `.blur .shadow .glow`, colour filters, `.blend`
 - Mask: `.clip_rect .clip_circle .clip_path .mask .mask_inverted`
-- Waktu: `sequence` (+ `.named("..")`), `Series`, `TransitionSeries` (+ `then_named`), `loop_sequence`, `freeze`
-- Font: `Font::load(path)`, `Font::find(&[..])`, `.fallback(&font)`, `Font::system_sans(bold)` (bisa ditimpa env `RUSTMOTION_FONT`)
+- Time: `sequence` (+ `.named("..")`), `Series`, `TransitionSeries` (+ `then_named`), `loop_sequence`, `freeze`
+- Fonts: `Font::load(path)`, `Font::find(&[..])`, `.fallback(&font)`, `Font::system_sans(bold)` (can be overridden with the env var `RUSTMOTION_FONT`)
 
-## Struktur
+## Structure
 ```
 src/anim.rs     interpolate, Easing, spring
-src/node.rs     pohon scene + builder API
-src/font.rs     shaping (rustybuzz) + bidi + fallback → path vektor + emoji berwarna
-src/paths.rs    parser path SVG, PathMeasure, trim/evolve, morph
-src/shapes.rs   star, polygon, triangle, pie, heart, ellipse, sudut bulat
-src/captions.rs SRT/VTT/JSON, halaman kata, render caption
-src/timeline.rs pengumpul Sequence untuk timeline Studio
-src/render.rs   rasterisasi (tiny-skia)
-src/effects.rs  blur gaussian, bayangan, matriks warna, proyeksi 3D + warp
-src/transitions.rs TransitionSeries + presentasi
+src/node.rs     scene tree + builder API
+src/font.rs     shaping (rustybuzz) + bidi + fallback → vector paths + colour emoji
+src/paths.rs    SVG path parser, PathMeasure, trim/evolve, morph
+src/shapes.rs   star, polygon, triangle, pie, heart, ellipse, rounded corners
+src/captions.rs SRT/VTT/JSON, word pages, caption rendering
+src/timeline.rs Sequence collector for the Studio timeline
+src/render.rs   rasterisation (tiny-skia)
+src/effects.rs  gaussian blur, shadows, colour matrices, 3D projection + warp
+src/transitions.rs TransitionSeries + presentations
 src/random.rs   random(seed), noise2d/noise3d
-src/audio_viz.rs decode audio, FFT spektrum, waveform, RMS
-src/video.rs    decoder video streaming (ffmpeg) + cache
-src/audio.rs    track audio → filter_complex ffmpeg
-src/studio.rs   server preview + src/studio.html (UI)
-src/project.rs  Composition, props bertipe, calculate_metadata, render paralel → ffmpeg, CLI
+src/audio_viz.rs audio decoding, FFT spectrum, waveform, RMS
+src/video.rs    streaming video decoder (ffmpeg) + cache
+src/audio.rs    audio tracks → ffmpeg filter_complex
+src/studio.rs   preview server + src/studio.html (UI)
+src/project.rs  Composition, typed props, calculate_metadata, parallel render → ffmpeg, CLI
 ```
 
-## Catatan
-- Hot reload membangun ulang binary yang sedang berjalan; di Windows file .exe yang sedang dipakai
-  tidak bisa ditimpa, jadi gunakan `--build` dengan `--target-dir` lain bila perlu.
-- Blur penuh-kanvas dengan sigma besar tetap paling mahal; sebisa mungkin batasi ke elemen kecil.
-- Gradien di emoji COLRv1 didekati dengan warna rata-rata; emoji bitmap (Noto/Apple) tampil persis.
-- `calculate_metadata` dipanggil Studio setiap props berubah — buat tetap cepat (cache bila perlu).
+## Notes
+- Hot reload rebuilds the binary that is currently running; on Windows a running .exe
+  can't be overwritten, so use `--build` with a different `--target-dir` if needed.
+- Full-canvas blur with a large sigma is still the most expensive; limit it to small elements where possible.
+- Gradients in COLRv1 emoji are approximated by their average colour; bitmap emoji (Noto/Apple) render exactly.
+- `calculate_metadata` is called by Studio every time props change — keep it fast (cache if needed).

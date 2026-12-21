@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="id">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -86,7 +86,7 @@
 <div class="app">
   <aside>
     <div class="brand"><i></i> rustmotion studio <span class="live off" id="live" title="hot reload"></span></div>
-    <h3>Komposisi</h3>
+    <h3>Compositions</h3>
     <ul class="comps" id="comps"></ul>
     <h3>Props</h3>
     <div class="props" id="props"><span class="empty">—</span></div>
@@ -112,19 +112,19 @@
   </main>
   <footer>
     <div class="controls">
-      <button id="toStart" title="Ke awal (Home)">⏮</button>
-      <button id="prev" title="Frame sebelumnya (←)">◀︎</button>
-      <button id="play" title="Putar/jeda (Spasi)">▶</button>
-      <button id="next" title="Frame berikutnya (→)">▶︎</button>
-      <button id="loop" title="Ulang (L)">🔁</button>
-      <button id="mute" title="Suara (M)">🔊</button>
+      <button id="toStart" title="Go to start (Home)">⏮</button>
+      <button id="prev" title="Previous frame (←)">◀︎</button>
+      <button id="play" title="Play/pause (Space)">▶</button>
+      <button id="next" title="Next frame (→)">▶︎</button>
+      <button id="loop" title="Loop (L)">🔁</button>
+      <button id="mute" title="Sound (M)">🔊</button>
       <span class="time" id="time"></span>
-      <label>Kualitas
+      <label>Quality
         <select id="scale">
           <option value="0.25">25%</option><option value="0.5" selected>50%</option><option value="1">100%</option>
         </select>
       </label>
-      <span class="kbd">Spasi putar · ←/→ frame · Shift = 10 frame · Home awal</span>
+      <span class="kbd">Space play · ←/→ frame · Shift = 10 frames · Home start</span>
     </div>
     <div class="timeline">
       <input type="range" id="scrub" min="0" max="0" value="0">
@@ -175,7 +175,7 @@ async function fetchFrame(f) {
 function pump() {
   if (!S.comp) return;
   const d = S.comp.duration;
-  // Utamakan frame saat ini, lalu prefetch ke depan.
+  // Prioritise the current frame, then prefetch ahead.
   for (let i = 0; i < (S.playing ? LOOKAHEAD : 1) && S.inflight < MAX_INFLIGHT; i++) {
     let f = S.frame + i;
     if (f >= d) { if (!S.loop) break; f %= d; }
@@ -187,7 +187,7 @@ function draw() {
   if (!S.comp) return;
   const tok = token();
   let bmp = S.cache.get(tok + ':' + S.frame);
-  if (!bmp) { // tampilkan frame terdekat sebelumnya selama menunggu
+  if (!bmp) { // show the nearest earlier frame while waiting
     for (let f = S.frame - 1; f >= Math.max(0, S.frame - 30) && !bmp; f--) bmp = S.cache.get(tok + ':' + f);
   }
   if (bmp) {
@@ -275,7 +275,7 @@ function propsQuery(extra) {
   return q;
 }
 
-// Kontrol sesuai jenis prop (skema dari Composition::prop_*).
+// Controls matching each prop kind (schema from Composition::prop_*).
 function propControl(spec) {
   const k = spec.key, wrap = document.createElement('label');
   const set = (v) => { S.props[k] = String(v); propsChanged(); };
@@ -322,7 +322,7 @@ function propControl(spec) {
   return wrap;
 }
 
-// Props berubah → hitung ulang metadata (calculate_metadata) & timeline, lalu render ulang.
+// Props changed → recompute metadata (calculate_metadata) & timeline, then re-render.
 let metaTimer = null;
 function propsChanged() {
   clearCache(); pump();
@@ -374,14 +374,14 @@ function selectComp(c, keep) {
   const prevProps = S.props;
   S.comp = c; S.frame = keep ? Math.min(keep.frame, c.duration - 1) : 0;
   S.props = Object.fromEntries(c.schema.map(p => [p.key, p.default]));
-  // Saat hot reload, pertahankan props yang sudah diedit.
+  // During hot reload, keep the props that were already edited.
   if (keep) for (const k of Object.keys(S.props)) if (k in prevProps) S.props[k] = prevProps[k];
   clearCache();
   document.querySelectorAll('.comps li').forEach(li => li.classList.toggle('active', li.dataset.id === c.id));
   $('scrub').max = c.duration - 1;
   const box = $('props'); box.innerHTML = '';
   $('propsErr').textContent = c.error ? '⚠ ' + c.error : '';
-  if (!c.schema.length) box.innerHTML = '<span class="empty">Tidak ada props</span>';
+  if (!c.schema.length) box.innerHTML = '<span class="empty">No props</span>';
   for (const spec of c.schema) box.appendChild(propControl(spec));
   history.replaceState(null, '', '#' + encodeURIComponent(c.id));
   buildAudio(); pump(); draw();
@@ -423,11 +423,11 @@ async function pollStatus() {
     }
     serverId = st.server;
     const b = st.build || {};
-    if (b.state === 'building') banner('building', '⚙︎ Membangun ulang…');
-    else if (b.state === 'error') banner('error', '✖ Build gagal — Studio masih memakai versi terakhir yang berhasil.<pre>' + esc(b.message || '') + '</pre>');
+    if (b.state === 'building') banner('building', '⚙︎ Rebuilding…');
+    else if (b.state === 'error') banner('error', '✖ Build failed — Studio is still using the last successful version.<pre>' + esc(b.message || '') + '</pre>');
     else banner(null);
   } catch (e) {
-    banner('offline', '⟳ Menghubungkan ulang ke server…');
+    banner('offline', '⟳ Reconnecting to the server…');
   }
   setTimeout(pollStatus, 700);
 }
@@ -457,7 +457,7 @@ $('renderBtn').onclick = async () => {
   } catch (e) { st.textContent = '✖ ' + e; }
 };
 
-// ---------- progres render ----------
+// ---------- render progress ----------
 let jobsTimer = null;
 async function pollJobs() {
   clearTimeout(jobsTimer);
@@ -471,11 +471,11 @@ async function pollJobs() {
       running: `⏳ ${j.comp}: ${j.done}/${j.total} (${pct}%) · ${j.fps.toFixed(0)} fps`,
       done: `✔ ${j.output} (${j.seconds.toFixed(1)}s)`,
       error: `✖ ${j.comp}: ${j.error}`,
-      cancelled: `■ ${j.comp}: dibatalkan`,
+      cancelled: `■ ${j.comp}: cancelled`,
     }[j.state];
     el.innerHTML = `<div class="line"><span>${esc(label)}</span></div><div class="bar"><i style="width:${j.state === 'running' ? pct : 100}%"></i></div>`;
     if (j.state === 'running') {
-      const b = document.createElement('button'); b.textContent = 'Batal';
+      const b = document.createElement('button'); b.textContent = 'Cancel';
       b.onclick = () => fetch('/api/jobs/cancel?job=' + j.id, { method: 'POST' }).then(pollJobs);
       el.querySelector('.line').appendChild(b);
     }

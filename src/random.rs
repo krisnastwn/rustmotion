@@ -1,13 +1,13 @@
-//! Keacakan deterministik: `random(seed)` dan gradient noise 2D/3D (mirip `@remotion/noise`).
+//! Deterministic randomness: `random(seed)` and 2D/3D gradient noise (like `@remotion/noise`).
 //!
-//! Hasilnya selalu sama untuk seed yang sama — di setiap frame, thread, mesin, dan versi Rust
-//! (tidak memakai `DefaultHasher` yang tidak dijamin stabil).
+//! The result is always the same for the same seed — on every frame, thread, machine, and Rust version
+//! (it avoids `DefaultHasher`, whose stability isn't guaranteed).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Nilai yang bisa dipakai sebagai seed.
+/// Values that can be used as a seed.
 pub trait Seed {
     fn seed_hash(&self) -> u64;
 }
@@ -75,20 +75,20 @@ fn mix(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Bilangan acak deterministik di `[0, 1)` (seperti `random(seed)` di Remotion).
+/// Deterministic random number in `[0, 1)` (like `random(seed)` in Remotion).
 ///
 /// ```
 /// use rustmotion::random;
-/// assert_eq!(random("bintang-3"), random("bintang-3"));
+/// assert_eq!(random("star-3"), random("star-3"));
 /// assert_ne!(random(1), random(2));
-/// let r = random(("partikel", 7));
+/// let r = random(("particle", 7));
 /// assert!((0.0..1.0).contains(&r));
 /// ```
 pub fn random(seed: impl Seed) -> f32 {
     (mix(seed.seed_hash()) >> 40) as f32 / (1u64 << 24) as f32
 }
 
-/// Acak di rentang `[min, max)`.
+/// Random in the range `[min, max)`.
 pub fn random_range(seed: impl Seed, min: f32, max: f32) -> f32 {
     min + (max - min) * random(seed)
 }
@@ -158,7 +158,7 @@ fn grad3(h: u8, x: f32, y: f32, z: f32) -> f32 {
     }
 }
 
-/// Noise 2D halus di `[-1, 1]`. Sama dengan `noise2D(seed, x, y)` di Remotion.
+/// Smooth 2D noise in `[-1, 1]`. Same as `noise2D(seed, x, y)` in Remotion.
 pub fn noise2d(seed: impl Seed, x: f32, y: f32) -> f32 {
     let p = perm(seed.seed_hash());
     let (xi, yi) = (x.floor(), y.floor());
@@ -174,7 +174,7 @@ pub fn noise2d(seed: impl Seed, x: f32, y: f32) -> f32 {
     (lerp(x1, x2, v) * 1.414).clamp(-1.0, 1.0)
 }
 
-/// Noise 3D halus di `[-1, 1]` (pakai `z` sebagai waktu untuk animasi yang mengalir).
+/// Smooth 3D noise in `[-1, 1]` (use `z` as time for flowing animation).
 pub fn noise3d(seed: impl Seed, x: f32, y: f32, z: f32) -> f32 {
     let p = perm(seed.seed_hash());
     let (xi, yi, zi) = (x.floor(), y.floor(), z.floor());
@@ -227,10 +227,10 @@ mod tests {
             max_step = max_step.max((v - prev).abs());
             prev = v;
         }
-        assert!(max_step < 0.05, "noise tidak halus: {max_step}");
+        assert!(max_step < 0.05, "noise is not smooth: {max_step}");
         assert_eq!(noise3d(1, 0.5, 1.5, 2.5), noise3d(1, 0.5, 1.5, 2.5));
         assert_ne!(noise2d(1, 0.5, 0.5), noise2d(2, 0.5, 0.5));
-        // Ada variasi nyata.
+        // There is real variation.
         let vals: Vec<f32> = (0..200).map(|i| noise3d("v", i as f32 * 0.37, 0.0, 1.1)).collect();
         assert!(vals.iter().cloned().fold(0.0, f32::max) > 0.3);
     }

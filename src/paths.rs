@@ -1,6 +1,6 @@
-//! Utilitas path, setara `@remotion/paths`:
-//! parse path SVG, ukur panjang, titik di panjang tertentu, potong (evolve/trim),
-//! dan morph antar dua path.
+//! Path utilities, the equivalent of `@remotion/paths`:
+//! parse SVG paths, measure length, find points at a given length, trim (evolve/trim),
+//! and morph between two paths.
 //!
 //! ```
 //! use rustmotion::paths::*;
@@ -16,17 +16,17 @@
 use tiny_skia::{Path, PathBuilder, PathSegment};
 
 // ----------------------------------------------------------------------------
-// Parser path SVG
+// SVG path parser
 // ----------------------------------------------------------------------------
 
-/// Parse atribut `d` SVG (M L H V C S Q T A Z, absolut & relatif) jadi `Path`.
+/// Parse an SVG `d` attribute (M L H V C S Q T A Z, absolute & relative) into a `Path`.
 pub fn parse_svg(d: &str) -> Result<Path, String> {
     let mut lx = Lexer { s: d.as_bytes(), i: 0 };
     let mut pb = PathBuilder::new();
-    let (mut cx, mut cy) = (0.0f32, 0.0f32); // titik sekarang
-    let (mut sx, mut sy) = (0.0f32, 0.0f32); // awal subpath
-    let mut last_ctrl: Option<(f32, f32)> = None; // untuk S
-    let mut last_q: Option<(f32, f32)> = None; // untuk T
+    let (mut cx, mut cy) = (0.0f32, 0.0f32); // current point
+    let (mut sx, mut sy) = (0.0f32, 0.0f32); // start of the subpath
+    let mut last_ctrl: Option<(f32, f32)> = None; // for S
+    let mut last_q: Option<(f32, f32)> = None; // for T
     let mut cmd: Option<u8> = None;
     let mut open = false;
 
@@ -40,7 +40,7 @@ pub fn parse_svg(d: &str) -> Result<Path, String> {
             cmd = Some(c);
             lx.i += 1;
         } else if cmd.is_none() {
-            return Err(format!("path SVG: perintah diharapkan di posisi {}", lx.i));
+            return Err(format!("SVG path: command expected at position {}", lx.i));
         }
         let c = cmd.unwrap();
         let rel = c.is_ascii_lowercase();
@@ -53,7 +53,7 @@ pub fn parse_svg(d: &str) -> Result<Path, String> {
                 pb.move_to(x, y);
                 open = true;
                 (cx, cy, sx, sy) = (x, y, x, y);
-                // Pasangan berikutnya setelah M = L implisit.
+                // Subsequent pairs after M are an implicit L.
                 cmd = Some(if rel { b'l' } else { b'L' });
             }
             b'L' => {
@@ -133,12 +133,12 @@ pub fn parse_svg(d: &str) -> Result<Path, String> {
                 (cx, cy) = (sx, sy);
                 cmd = None;
             }
-            other => return Err(format!("path SVG: perintah tidak dikenal '{}'", other as char)),
+            other => return Err(format!("SVG path: unknown command '{}'", other as char)),
         }
         last_ctrl = prev_ctrl;
         last_q = prev_q;
     }
-    pb.finish().ok_or_else(|| "path SVG kosong".to_string())
+    pb.finish().ok_or_else(|| "SVG path is empty".to_string())
 }
 
 fn ensure_open(pb: &mut PathBuilder, open: &mut bool, x: f32, y: f32) {
@@ -170,7 +170,7 @@ impl Lexer<'_> {
                 self.i += 1;
                 Ok(true)
             }
-            _ => Err(format!("path SVG: flag busur (0/1) diharapkan di posisi {}", self.i)),
+            _ => Err(format!("SVG path: arc flag (0/1) expected at position {}", self.i)),
         }
     }
     fn num(&mut self) -> Result<f32, String> {
@@ -208,11 +208,11 @@ impl Lexer<'_> {
         std::str::from_utf8(&s[start..self.i])
             .ok()
             .and_then(|t| t.parse::<f32>().ok())
-            .ok_or_else(|| format!("path SVG: angka diharapkan di posisi {start}"))
+            .ok_or_else(|| format!("SVG path: number expected at position {start}"))
     }
 }
 
-/// Busur elips SVG → kurva kubik (maks 90° per segmen).
+/// SVG elliptical arc → cubic curves (at most 90° per segment).
 #[allow(clippy::too_many_arguments)]
 fn arc_to(pb: &mut PathBuilder, x1: f32, y1: f32, rx: f32, ry: f32, rot_deg: f32, large: bool, sweep: bool, x2: f32, y2: f32) {
     let (mut rx, mut ry) = (rx.abs() as f64, ry.abs() as f64);
@@ -289,14 +289,14 @@ fn arc_to(pb: &mut PathBuilder, x1: f32, y1: f32, rx: f32, ry: f32, rot_deg: f32
 }
 
 // ----------------------------------------------------------------------------
-// Pengukuran
+// Measuring
 // ----------------------------------------------------------------------------
 
-/// Satu subpath yang sudah diratakan jadi polyline.
+/// One subpath that has been flattened into a polyline.
 #[derive(Clone, Debug)]
 pub struct Contour {
     pub points: Vec<(f32, f32)>,
-    /// Panjang kumulatif sampai `points[i]`.
+    /// Cumulative length up to `points[i]`.
     pub cum: Vec<f32>,
     pub closed: bool,
 }
@@ -323,7 +323,7 @@ impl Contour {
         (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, angle)
     }
 
-    /// Titik-titik polyline di rentang panjang `[a, b]`.
+    /// Polyline points in the length range `[a, b]`.
     fn slice(&self, a: f32, b: f32) -> Vec<(f32, f32)> {
         let mut out = vec![{
             let p = self.at(a);
@@ -340,7 +340,7 @@ impl Contour {
     }
 }
 
-/// Titik pada path, plus arah garis singgung (derajat, 0 = ke kanan, searah jarum jam).
+/// A point on a path, plus the tangent direction (degrees, 0 = to the right, clockwise).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointAt {
     pub x: f32,
@@ -348,13 +348,13 @@ pub struct PointAt {
     pub angle: f32,
 }
 
-/// Pengukur path: panjang total, titik pada panjang tertentu, potongan path.
+/// Path measurer: total length, point at a given length, path segments.
 #[derive(Clone, Debug)]
 pub struct PathMeasure {
     pub contours: Vec<Contour>,
 }
 
-/// Toleransi perataan kurva (piksel).
+/// Curve flattening tolerance (pixels).
 const FLATTEN_STEP: f32 = 1.5;
 
 impl PathMeasure {
@@ -416,12 +416,12 @@ impl PathMeasure {
         Self { contours }
     }
 
-    /// Panjang total semua subpath.
+    /// Total length of all subpaths.
     pub fn length(&self) -> f32 {
         self.contours.iter().map(|c| c.length()).sum()
     }
 
-    /// Titik pada panjang `d` (dijepit ke `[0, length]`).
+    /// Point at length `d` (clamped to `[0, length]`).
     pub fn point_at(&self, d: f32) -> PointAt {
         let mut d = d.max(0.0);
         for (i, c) in self.contours.iter().enumerate() {
@@ -434,12 +434,12 @@ impl PathMeasure {
         PointAt { x: 0.0, y: 0.0, angle: 0.0 }
     }
 
-    /// Titik pada progres `t` ∈ [0, 1].
+    /// Point at progress `t` ∈ [0, 1].
     pub fn point_at_progress(&self, t: f32) -> PointAt {
         self.point_at(t.clamp(0.0, 1.0) * self.length())
     }
 
-    /// Potongan path dari panjang `start` sampai `end` (seperti trim path di After Effects).
+    /// Path segment from length `start` to `end` (like trim path in After Effects).
     pub fn segment(&self, start: f32, end: f32) -> Option<Path> {
         let (start, end) = (start.max(0.0), end.min(self.length()));
         if end - start <= 1e-4 {
@@ -452,7 +452,7 @@ impl PathMeasure {
             let (a, b) = ((start - base).max(0.0), (end - base).min(len));
             if b > a {
                 if c.closed && a <= 1e-4 && b >= len - 1e-4 {
-                    // Utuh → tetap tertutup.
+                    // Whole → stays closed.
                     pb.move_to(c.points[0].0, c.points[0].1);
                     for p in &c.points[1..] {
                         pb.line_to(p.0, p.1);
@@ -471,7 +471,7 @@ impl PathMeasure {
         pb.finish()
     }
 
-    /// Ambil `n` titik berjarak sama sepanjang satu contour.
+    /// Take `n` evenly spaced points along one contour.
     fn resample(c: &Contour, n: usize) -> Vec<(f32, f32)> {
         let len = c.length();
         let div = if c.closed { n as f32 } else { (n - 1).max(1) as f32 };
@@ -499,24 +499,24 @@ fn dist(a: (f32, f32), b: (f32, f32)) -> f32 {
     ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
 }
 
-/// Panjang path.
+/// Path length.
 pub fn path_length(p: &Path) -> f32 {
     PathMeasure::new(p).length()
 }
 
-/// Titik (dan arah) pada panjang tertentu.
+/// Point (and direction) at a given length.
 pub fn point_at_length(p: &Path, d: f32) -> PointAt {
     PathMeasure::new(p).point_at(d)
 }
 
-/// Potong path: `start`/`end` dalam progres 0..1.
+/// Trim a path: `start`/`end` as progress 0..1.
 pub fn trim_path(p: &Path, start: f32, end: f32) -> Option<Path> {
     let m = PathMeasure::new(p);
     let len = m.length();
     m.segment(start.clamp(0.0, 1.0) * len, end.clamp(0.0, 1.0) * len)
 }
 
-/// Bagian path yang "tergambar" sampai progres `t` (seperti `evolvePath`).
+/// The part of the path that has been "drawn" up to progress `t` (like `evolvePath`).
 pub fn evolve_path(p: &Path, t: f32) -> Option<Path> {
     trim_path(p, 0.0, t)
 }
@@ -533,10 +533,10 @@ fn signed_area(pts: &[(f32, f32)]) -> f32 {
     }).sum::<f32>() / 2.0
 }
 
-/// Morph dari path `a` ke `b` (t = 0 → a, t = 1 → b).
+/// Morph from path `a` to `b` (t = 0 → a, t = 1 → b).
 ///
-/// Subpath dipasangkan menurut urutan; titik-titik di-resample sama banyak,
-/// arah putaran disamakan, dan titik awal diselaraskan supaya morph tidak "berputar".
+/// Subpaths are paired in order; points are resampled to the same count,
+/// winding direction is unified, and the start point is aligned so the morph doesn't "spin".
 pub fn interpolate_path(a: &Path, b: &Path, t: f32) -> Option<Path> {
     let (ma, mb) = (PathMeasure::new(a), PathMeasure::new(b));
     let count = ma.contours.len().max(mb.contours.len());
@@ -560,7 +560,7 @@ pub fn interpolate_path(a: &Path, b: &Path, t: f32) -> Option<Path> {
             if signed_area(&pa).signum() != signed_area(&pb_pts).signum() {
                 pb_pts.reverse();
             }
-            // Pilih rotasi titik awal dengan jarak total terkecil.
+            // Pick the start-point rotation with the smallest total distance.
             let step = (n / 120).max(1);
             let best = (0..n)
                 .step_by(step)
@@ -596,7 +596,7 @@ mod tests {
         let p = parse_svg("M10,10 h80 v80 H10 Z m 20 20 l10 0 c 5 0 5 10 0 10 s -5 -10 0 -10 q5 5 10 0 t 10 0 a5 5 0 1 0 10 0 A 5 5 0 0 1 80 30 z").unwrap();
         let b = p.bounds();
         assert!((b.left() - 10.0).abs() < 0.01 && (b.right() - 90.0).abs() < 0.01);
-        // Format padat: "1.5.5" = 1.5 dan .5, eksponen, flag busur tanpa spasi.
+        // Compact format: "1.5.5" = 1.5 and .5, exponent, arc flags without spaces.
         let q = parse_svg("M0 0L1.5.5L1e1-2a1 1 0 001 1").unwrap();
         assert_eq!(q.points()[1], tiny_skia::Point::from_xy(1.5, 0.5));
         assert_eq!(q.points()[2], tiny_skia::Point::from_xy(10.0, -2.0));
@@ -606,13 +606,13 @@ mod tests {
 
     #[test]
     fn arc_is_circle() {
-        // Dua setengah lingkaran r=50 → keliling ≈ 2π·50.
+        // Two half circles with r=50 → circumference ≈ 2π·50.
         let p = parse_svg("M0 50 A50 50 0 0 1 100 50 A50 50 0 0 1 0 50 Z").unwrap();
         let l = path_length(&p);
         assert!((l - 314.159).abs() < 1.0, "{l}");
         let top = point_at_length(&p, l / 4.0);
         assert!((top.x - 50.0).abs() < 1.0 && top.y.abs() < 1.0, "{top:?}");
-        assert!(top.angle.abs() < 3.0, "garis singgung di puncak horizontal: {}", top.angle);
+        assert!(top.angle.abs() < 3.0, "tangent at the top is horizontal: {}", top.angle);
     }
 
     #[test]

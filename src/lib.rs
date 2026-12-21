@@ -1,7 +1,7 @@
 //! # rustmotion
 //!
-//! Bikin video secara programatik dengan Rust, terinspirasi [Remotion](https://remotion.dev).
-//! Setiap frame adalah fungsi murni `Fn(&Ctx) -> Node`: baca `ctx.frame`, kembalikan scene.
+//! Make videos programmatically with Rust, inspired by [Remotion](https://remotion.dev).
+//! Every frame is a pure function `Fn(&Ctx) -> Node`: read `ctx.frame`, return a scene.
 //!
 //! ```no_run
 //! use rustmotion::prelude::*;
@@ -11,7 +11,7 @@
 //!     Project::new()
 //!         .add(Composition::new("Hello", 1280, 720, 30.0, 90, move |ctx| {
 //!             let s = spring(ctx.frame as f32, ctx.fps, SpringConfig::default());
-//!             text("Halo!", &font).size(120.0).align(Align::Center).at(640.0, 300.0)
+//!             text("Hello!", &font).size(120.0).align(Align::Center).at(640.0, 300.0)
 //!                 .scale_at(s, 640.0, 360.0)
 //!         }))
 //!         .run();
@@ -40,33 +40,33 @@ pub mod video;
 
 pub use tiny_skia;
 
-/// Konteks frame yang diterima setiap komponen
-/// (gabungan `useCurrentFrame()` + `useVideoConfig()` di Remotion).
+/// Frame context received by every component
+/// (combines `useCurrentFrame()` + `useVideoConfig()` in Remotion).
 #[derive(Clone, Debug)]
 pub struct Ctx {
-    /// Frame saat ini, relatif terhadap `Sequence` terdekat.
+    /// Current frame, relative to the nearest `Sequence`.
     pub frame: i64,
-    /// Frame absolut di komposisi (tidak terpengaruh `Sequence`) — mis. untuk
-    /// menyinkronkan visualisasi audio dengan musik komposisi.
+    /// Absolute frame in the composition (unaffected by `Sequence`) — e.g. for
+    /// syncing audio visualisation with the composition's music.
     pub global_frame: i64,
     pub fps: f32,
     pub width: u32,
     pub height: u32,
-    /// Durasi (frame) dari komposisi atau `Sequence` terdekat.
+    /// Duration (frames) of the composition or the nearest `Sequence`.
     pub duration: i64,
     pub props: Arc<HashMap<String, String>>,
 }
 
 impl Ctx {
-    /// Frame sebagai `f32` (praktis untuk `interpolate`).
+    /// Frame as `f32` (handy for `interpolate`).
     pub fn f(&self) -> f32 {
         self.frame as f32
     }
-    /// Waktu dalam detik.
+    /// Time in seconds.
     pub fn time(&self) -> f32 {
         self.frame as f32 / self.fps
     }
-    /// Progres 0..=1 di dalam durasi saat ini.
+    /// Progress 0..=1 within the current duration.
     pub fn progress(&self) -> f32 {
         if self.duration <= 1 { 1.0 } else { self.frame as f32 / (self.duration - 1) as f32 }
     }
@@ -79,23 +79,23 @@ impl Ctx {
     pub fn prop_or<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
         self.prop(key).unwrap_or(default)
     }
-    /// Prop angka (0 jika tidak ada / bukan angka).
+    /// Numeric prop (0 if missing / not a number).
     pub fn prop_f32(&self, key: &str) -> f32 {
         self.prop(key).and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
     }
-    /// Prop angka bulat (dibulatkan; 0 jika tidak ada).
+    /// Integer prop (rounded; 0 if missing).
     pub fn prop_i64(&self, key: &str) -> i64 {
         self.prop_f32(key).round() as i64
     }
-    /// Prop boolean (`true`/`1`/`yes`).
+    /// Boolean prop (`true`/`1`/`yes`).
     pub fn prop_bool(&self, key: &str) -> bool {
         matches!(self.prop(key), Some("true" | "1" | "yes"))
     }
-    /// Prop warna hex (putih jika tidak valid).
+    /// Hex colour prop (white if invalid).
     pub fn prop_color(&self, key: &str) -> node::Color {
         self.prop(key).and_then(node::Color::parse).unwrap_or(node::Color::WHITE)
     }
-    /// Konversi detik ke frame.
+    /// Convert seconds to frames.
     pub fn seconds(&self, s: f32) -> i64 {
         (s * self.fps).round() as i64
     }

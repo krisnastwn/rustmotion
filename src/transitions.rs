@@ -1,14 +1,14 @@
-//! Transisi antar-scene (mirip `@remotion/transitions` / `<TransitionSeries>`).
+//! Transitions between scenes (like `@remotion/transitions` / `<TransitionSeries>`).
 //!
-//! Transisi *tumpang-tindih* dengan dua scene di kiri-kanannya, jadi durasi total =
-//! jumlah durasi scene − jumlah durasi transisi (sama seperti Remotion).
+//! A transition *overlaps* the two scenes on either side of it, so the total duration =
+//! the sum of scene durations − the sum of transition durations (same as Remotion).
 //!
 //! ```no_run
 //! use rustmotion::prelude::*;
 //! let s = TransitionSeries::new()
-//!     .then(60, |ctx| text("Satu", &Font::system_sans(true).unwrap()))
+//!     .then(60, |ctx| text("One", &Font::system_sans(true).unwrap()))
 //!     .transition(Presentation::slide_from_right(), 20)
-//!     .then(60, |ctx| text("Dua", &Font::system_sans(true).unwrap()));
+//!     .then(60, |ctx| text("Two", &Font::system_sans(true).unwrap()));
 //! assert_eq!(s.total(), 100);
 //! let node = s.build();
 //! ```
@@ -20,7 +20,7 @@ use crate::effects::Rotate3d;
 use crate::node::{polygon, rect, sequence, Color, Component, Node};
 use crate::Ctx;
 
-/// Arah gerak transisi.
+/// Direction of a transition's motion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     FromLeft,
@@ -29,27 +29,27 @@ pub enum Direction {
     FromBottom,
 }
 
-/// Fungsi presentasi kustom: `(node, progress 0..1, entering, ctx) -> node`.
+/// Custom presentation function: `(node, progress 0..1, entering, ctx) -> node`.
 pub type PresentFn = Arc<dyn Fn(Node, f32, bool, &Ctx) -> Node + Send + Sync>;
 
-/// Cara dua scene berganti.
+/// How two scenes swap.
 #[derive(Clone)]
 pub enum Presentation {
-    /// Silang-pudar.
+    /// Cross-fade.
     Fade,
-    /// Scene baru mendorong scene lama keluar.
+    /// The new scene pushes the old scene out.
     Slide(Direction),
-    /// Scene baru tersingkap oleh tepi yang bergerak.
+    /// The new scene is revealed by a moving edge.
     Wipe(Direction),
-    /// Scene baru tersingkap searah jarum jam dari arah jam 12.
+    /// The new scene is revealed clockwise starting from 12 o'clock.
     ClockWipe,
-    /// Scene baru tersingkap dari lingkaran yang membesar di tengah.
+    /// The new scene is revealed by a growing circle in the centre.
     Iris,
-    /// Scene lama mengecil & memudar, scene baru membesar dari sedikit lebih besar.
+    /// The old scene shrinks & fades, the new scene grows from slightly larger.
     Zoom,
-    /// Kartu berbalik 3D mengelilingi sumbu Y, dengan perspektif.
+    /// A card flips in 3D around the Y axis, with perspective.
     Flip,
-    /// Scene berada di sisi-sisi kubus 3D yang berputar.
+    /// The scenes sit on the faces of a rotating 3D cube.
     Cube(Direction),
     Custom(PresentFn),
 }
@@ -86,7 +86,7 @@ impl Presentation {
         Self::Custom(Arc::new(f))
     }
 
-    /// Terapkan ke `node`. `p` = progres transisi 0..1; `entering` = scene yang masuk.
+    /// Apply to `node`. `p` = transition progress 0..1; `entering` = the incoming scene.
     pub fn apply(&self, node: Node, p: f32, entering: bool, ctx: &Ctx) -> Node {
         let (w, h) = (ctx.width as f32, ctx.height as f32);
         let (cx, cy) = (w / 2.0, h / 2.0);
@@ -94,7 +94,7 @@ impl Presentation {
             Presentation::Fade => node.opacity(if entering { p } else { 1.0 - p }),
             Presentation::Slide(d) => {
                 let (ux, uy) = unit(*d);
-                // Scene masuk datang dari sisi `d`; scene keluar terdorong ke sisi seberang.
+                // The entering scene comes from side `d`; the exiting scene is pushed to the opposite side.
                 let k = if entering { 1.0 - p } else { -p };
                 node.translate(ux * w * k, uy * h * k)
             }
@@ -141,8 +141,8 @@ impl Presentation {
                 }
             }
             Presentation::Flip => {
-                // Paruh pertama: scene lama berputar 0→90°; paruh kedua: scene baru −90→0°.
-                // Kartu sedikit menjauh di tengah putaran agar terasa bervolume.
+                // First half: the old scene rotates 0→90°; second half: the new scene −90→0°.
+                // The card moves slightly away mid-rotation so it feels voluminous.
                 let tz = -0.25 * w * (std::f32::consts::PI * p).sin();
                 let ry = if entering {
                     if p < 0.5 {
@@ -160,8 +160,8 @@ impl Presentation {
             Presentation::Cube(d) => {
                 let persp = 1.6 * w.max(h);
                 let tz = -0.2 * w.max(h) * (std::f32::consts::PI * p).sin();
-                // (rx, ry, pivot, geser): sisi yang keluar berengsel di tepi yang
-                // bersentuhan dengan sisi yang masuk.
+                // (rx, ry, pivot, shift): the exiting face hinges on the edge that
+                // touches the entering face.
                 let q = 1.0 - p;
                 let (rx, ry, px, py, dx, dy) = match (d, entering) {
                     (Direction::FromRight, false) => (0.0, -90.0 * p, w, cy, -w * p, 0.0),
@@ -202,7 +202,7 @@ enum Item {
     Transition(Trans),
 }
 
-/// Rangkaian scene dengan transisi (seperti `<TransitionSeries>`).
+/// A series of scenes with transitions (like `<TransitionSeries>`).
 #[derive(Clone, Default)]
 pub struct TransitionSeries {
     items: Vec<Item>,
@@ -213,19 +213,19 @@ impl TransitionSeries {
         Self::default()
     }
 
-    /// Tambah scene berdurasi `duration` frame.
+    /// Add a scene lasting `duration` frames.
     pub fn then(mut self, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
         self.items.push(Item::Scene(duration.max(1), Arc::new(f), None));
         self
     }
 
-    /// Seperti [`TransitionSeries::then`], dengan nama yang tampil di timeline Studio.
+    /// Like [`TransitionSeries::then`], with a name shown in the Studio timeline.
     pub fn then_named(mut self, name: &str, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
         self.items.push(Item::Scene(duration.max(1), Arc::new(f), Some(name.to_string())));
         self
     }
 
-    /// Transisi antara scene sebelumnya dan berikutnya (easing default: EaseInOut).
+    /// Transition between the previous and next scene (default easing: EaseInOut).
     pub fn transition(self, presentation: Presentation, duration: i64) -> Self {
         self.transition_with(presentation, duration, Easing::EaseInOut)
     }
@@ -235,7 +235,7 @@ impl TransitionSeries {
         self
     }
 
-    /// Durasi total (frame).
+    /// Total duration (frames).
     pub fn total(&self) -> i64 {
         self.items
             .iter()
@@ -262,7 +262,7 @@ impl TransitionSeries {
                 _ => None,
             };
             if let Some(t) = &incoming {
-                assert!(t.duration <= *dur, "durasi transisi ({}) melebihi durasi scene ({dur})", t.duration);
+                assert!(t.duration <= *dur, "transition duration ({}) exceeds scene duration ({dur})", t.duration);
             }
             let (dur, comp) = (*dur, comp.clone());
             let (inc, out) = (incoming.clone(), outgoing.clone());
@@ -329,12 +329,12 @@ mod tests {
     #[test]
     fn wipe_reveals_from_left() {
         let n = TransitionSeries::new().then(40, red).transition_with(Presentation::wipe(Direction::FromLeft), 10, Easing::Linear).then(30, blue).build();
-        // Sebelum transisi: merah penuh. Pertengahan: kiri biru, kanan merah. Setelah: biru penuh.
+        // Before the transition: solid red. Midway: left blue, right red. After: solid blue.
         let p = render(&n, 10);
         assert_eq!(p.pixel(90, 25).unwrap().red(), 255);
         let p = render(&n, 35);
-        assert_eq!(p.pixel(10, 25).unwrap().blue(), 255, "kiri sudah biru");
-        assert_eq!(p.pixel(90, 25).unwrap().red(), 255, "kanan masih merah");
+        assert_eq!(p.pixel(10, 25).unwrap().blue(), 255, "left is already blue");
+        assert_eq!(p.pixel(90, 25).unwrap().red(), 255, "right is still red");
         let p = render(&n, 45);
         assert_eq!(p.pixel(90, 25).unwrap().blue(), 255);
     }
@@ -342,13 +342,13 @@ mod tests {
     #[test]
     fn flip_is_perspective_not_flat() {
         let n = TransitionSeries::new().then(40, red).transition_with(Presentation::flip(), 10, Easing::Linear).then(30, blue).build();
-        // p = 0,3 → scene lama berputar ~54°: tepi kanan menjauh → lebih pendek dari tepi kiri.
+        // p = 0.3 → the old scene rotates ~54°: the right edge recedes → shorter than the left edge.
         let p = render(&n, 33);
         let col_h = |x: u32| (0..50).filter(|&y| p.pixel(x, y).unwrap().alpha() > 128).count();
         let (left, right) = (col_h(36), col_h(62));
-        assert!(left > right, "perspektif: kiri {left} harus lebih tinggi dari kanan {right}");
+        assert!(left > right, "perspective: left {left} must be taller than right {right}");
         assert!(right > 0);
-        // p = 0,8 → scene baru (biru) terlihat.
+        // p = 0.8 → the new scene (blue) is visible.
         let p = render(&n, 38);
         assert_eq!(p.pixel(50, 25).unwrap().blue(), 255);
     }
@@ -357,14 +357,14 @@ mod tests {
     fn cube_shows_both_faces() {
         let n = TransitionSeries::new().then(40, red).transition_with(Presentation::cube(Direction::FromRight), 10, Easing::Linear).then(30, blue).build();
         let p = render(&n, 35);
-        assert!(p.pixel(15, 25).unwrap().red() > 200, "sisi lama di kiri");
-        assert!(p.pixel(85, 25).unwrap().blue() > 200, "sisi baru di kanan");
+        assert!(p.pixel(15, 25).unwrap().red() > 200, "old face on the left");
+        assert!(p.pixel(85, 25).unwrap().blue() > 200, "new face on the right");
     }
 
     #[test]
     fn slide_moves_both_scenes() {
         let n = TransitionSeries::new().then(40, red).transition_with(Presentation::slide_from_right(), 10, Easing::Linear).then(30, blue).build();
-        let p = render(&n, 35); // progres 0,5
+        let p = render(&n, 35); // progress 0.5
         assert_eq!(p.pixel(20, 25).unwrap().red(), 255);
         assert_eq!(p.pixel(80, 25).unwrap().blue(), 255);
     }

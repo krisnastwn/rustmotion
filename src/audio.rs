@@ -1,27 +1,27 @@
-//! Track audio untuk komposisi (mirip `<Audio>` di Remotion), dicampur oleh ffmpeg.
+//! Audio tracks for a composition (like `<Audio>` in Remotion), mixed by ffmpeg.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Kurva volume: menerima frame relatif terhadap awal klip, mengembalikan pengali volume.
+/// Volume curve: takes the frame relative to the clip start and returns a volume multiplier.
 pub type VolumeFn = Arc<dyn Fn(i64) -> f32 + Send + Sync>;
 
-/// Satu klip audio yang ditempatkan di timeline komposisi.
+/// One audio clip placed on the composition timeline.
 #[derive(Clone)]
 pub struct Audio {
     pub path: String,
-    /// Frame komposisi saat audio mulai.
+    /// Composition frame at which the audio starts.
     pub from: i64,
-    /// Lama diputar (frame); `None` = sampai akhir komposisi.
+    /// Playback length (frames); `None` = until the end of the composition.
     pub duration: Option<i64>,
-    /// Potong awal file audio (detik).
+    /// Trim the start of the audio file (seconds).
     pub trim_start: f32,
     pub volume: f32,
-    /// Fade in/out dalam detik.
+    /// Fade in/out in seconds.
     pub fade_in: f32,
     pub fade_out: f32,
     pub looped: bool,
-    /// Kurva volume per frame (dikalikan dengan `volume` dan fade).
+    /// Per-frame volume curve (multiplied with `volume` and the fades).
     pub volume_fn: Option<VolumeFn>,
 }
 
@@ -56,25 +56,25 @@ impl Audio {
         }
     }
 
-    /// Volume yang berubah per frame (seperti `volume={(f) => ...}` di Remotion).
-    /// `frame` dihitung dari awal klip.
+    /// Volume that changes per frame (like `volume={(f) => ...}` in Remotion).
+    /// `frame` counts from the start of the clip.
     ///
     /// ```
     /// use rustmotion::prelude::*;
-    /// // Ducking: musik mengecil di frame 60–120 saat narasi.
-    /// let a = Audio::new("musik.mp3").volume_fn(|f| interpolate_clamped(f as f32, &[50.0, 60.0, 120.0, 130.0], &[1.0, 0.25, 0.25, 1.0]));
+    /// // Ducking: the music dips between frames 60–120 while the narration plays.
+    /// let a = Audio::new("music.mp3").volume_fn(|f| interpolate_clamped(f as f32, &[50.0, 60.0, 120.0, 130.0], &[1.0, 0.25, 0.25, 1.0]));
     /// ```
     pub fn volume_fn(mut self, f: impl Fn(i64) -> f32 + Send + Sync + 'static) -> Self {
         self.volume_fn = Some(Arc::new(f));
         self
     }
 
-    /// Volume akhir di frame klip `local` (tanpa fade).
+    /// Final volume at clip frame `local` (without fades).
     pub fn volume_at(&self, local: i64) -> f32 {
         self.volume * self.volume_fn.as_ref().map_or(1.0, |f| f(local).max(0.0))
     }
 
-    /// Akhir klip yang benar-benar terdengar: dipotong ke panjang file (kecuali `looped`).
+    /// End of the clip that is actually audible: capped to the file length (unless `looped`).
     pub fn audible_end(&self, comp_duration: i64, fps: f32) -> i64 {
         let end = self.end(comp_duration);
         if self.looped {
@@ -109,19 +109,19 @@ impl Audio {
         self.fade_out = seconds;
         self
     }
-    /// Ulangi file audio terus-menerus.
+    /// Loop the audio file continuously.
     pub fn looped(mut self) -> Self {
         self.looped = true;
         self
     }
 
-    /// Akhir klip (frame komposisi, eksklusif).
+    /// End of the clip (composition frame, exclusive).
     pub fn end(&self, comp_duration: i64) -> i64 {
         self.duration.map_or(comp_duration, |d| (self.from + d).min(comp_duration))
     }
 }
 
-/// Durasi file audio/video (detik) via ffprobe; hasil di-cache.
+/// Duration of an audio/video file (seconds) via ffprobe; results are cached.
 pub fn probe_duration(path: &str) -> Option<f32> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<f32>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -137,10 +137,10 @@ pub fn probe_duration(path: &str) -> Option<f32> {
     v
 }
 
-/// Laju perintah volume (per detik) untuk kurva volume — cukup halus agar tidak "berderak".
+/// Rate of volume commands (per second) for the volume curve — fine enough to avoid "crackling".
 const VOLUME_RATE: f32 = 100.0;
 
-/// Tulis file perintah `asendcmd` untuk kurva volume; interpolasi linear antar frame.
+/// Write the `asendcmd` command file for a volume curve; linear interpolation between frames.
 fn write_volume_cmds(a: &Audio, label: &str, frames: i64, fps: f32, path: &std::path::Path) -> std::io::Result<()> {
     let mut out = String::new();
     let steps = ((frames as f32 / fps) * VOLUME_RATE).ceil() as i64;
@@ -159,11 +159,11 @@ fn write_volume_cmds(a: &Audio, label: &str, frames: i64, fps: f32, path: &std::
     std::fs::write(path, out)
 }
 
-/// Argumen input ffmpeg dan `-filter_complex` untuk mencampur semua track.
-/// Input video diasumsikan index 0; audio mulai index 1.
-/// Mengembalikan juga file sementara yang harus dihapus setelah render.
-/// Jika `with_base`, input 0 adalah trek senyap yang ikut dicampur (untuk ekspor audio saja).
-/// `cut` (detik) memotong awal hasil campuran (untuk render sebagian frame).
+/// ffmpeg input arguments and `-filter_complex` for mixing all tracks.
+/// The video input is assumed to be index 0; audio starts at index 1.
+/// Also returns temporary files that must be deleted after rendering.
+/// If `with_base`, input 0 is a silent track that is mixed in (for audio-only export).
+/// `cut` (seconds) trims the start of the mix (for partial-frame renders).
 pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_base: bool, cut: f32) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
     let mut temps = Vec::new();
     let mut inputs = Vec::new();
@@ -182,7 +182,7 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_b
         let len = (end - a.from) as f32 / fps;
         let mut f = format!("[{}:a]atrim=start={:.4}:duration={len:.4},asetpts=PTS-STARTPTS", n + 1, a.trim_start);
         if a.volume_fn.is_some() {
-            // Path relatif (tanpa ':' ala Windows) agar aman di dalam filtergraph.
+            // Relative path (no Windows-style ':') so it is safe inside the filtergraph.
             let dir = std::path::Path::new(".rustmotion-tmp");
             let _ = std::fs::create_dir_all(dir);
             let file = dir.join(format!("vol-{}-{n}.cmd", std::process::id()));

@@ -1,26 +1,26 @@
-//! Efek berbasis layer: blur gaussian (aproksimasi 3x box blur) dan drop shadow.
+//! Layer-based effects: gaussian blur (approximated by 3× box blur) and drop shadow.
 
 use crate::node::Color;
 use rayon::prelude::*;
 use tiny_skia::{FilterQuality, Pixmap, PixmapPaint, Transform};
 
-/// Efek yang diterapkan pada satu subtree.
+/// Effect applied to a single subtree.
 #[derive(Clone, Copy, Debug)]
 pub enum Effect {
-    /// Blur gaussian; `sigma` dalam piksel lokal (mirip CSS `blur()`).
+    /// Gaussian blur; `sigma` in local pixels (like CSS `blur()`).
     Blur(f32),
-    /// Drop shadow seperti CSS `drop-shadow(dx dy blur color)`.
+    /// Drop shadow like CSS `drop-shadow(dx dy blur color)`.
     Shadow { color: Color, blur: f32, dx: f32, dy: f32 },
-    /// Matriks warna 4×5 (baris R,G,B,A; kolom ke-5 = offset), domain 0..1, alpha tidak premultiplied.
-    /// Dibuat lewat [`ColorMatrix`]: brightness, contrast, saturate, grayscale, sepia, hue-rotate, invert.
+    /// 4×5 colour matrix (rows R,G,B,A; 5th column = offset), 0..1 domain, non-premultiplied alpha.
+    /// Build one with [`ColorMatrix`]: brightness, contrast, saturate, grayscale, sepia, hue-rotate, invert.
     ColorMatrix(ColorMatrix),
-    /// Komposit subtree ke latar dengan blend mode (multiply, screen, overlay, ...).
+    /// Composite the subtree onto the backdrop with a blend mode (multiply, screen, overlay, ...).
     Blend(tiny_skia::BlendMode),
-    /// Rotasi 3D dengan perspektif (CSS `rotateX/rotateY` + `perspective`).
+    /// 3D rotation with perspective (CSS `rotateX/rotateY` + `perspective`).
     Rotate3d(Rotate3d),
 }
 
-/// Matriks warna 4×5 (definisi sama dengan CSS Filter Effects).
+/// 4×5 colour matrix (same definition as CSS Filter Effects).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorMatrix(pub [f32; 20]);
 
@@ -41,16 +41,16 @@ impl ColorMatrix {
         ])
     }
 
-    /// 1 = asli, 0 = hitam, >1 lebih terang.
+    /// 1 = original, 0 = black, >1 brighter.
     pub fn brightness(b: f32) -> Self {
         Self::rgb([b, 0.0, 0.0, 0.0, b, 0.0, 0.0, 0.0, b], [0.0; 3])
     }
-    /// 1 = asli, 0 = abu-abu rata, >1 lebih kontras.
+    /// 1 = original, 0 = flat grey, >1 more contrast.
     pub fn contrast(c: f32) -> Self {
         let o = 0.5 - 0.5 * c;
         Self::rgb([c, 0.0, 0.0, 0.0, c, 0.0, 0.0, 0.0, c], [o; 3])
     }
-    /// 1 = asli, 0 = hitam-putih, >1 lebih jenuh.
+    /// 1 = original, 0 = black & white, >1 more saturated.
     pub fn saturate(s: f32) -> Self {
         Self::rgb(
             [
@@ -61,11 +61,11 @@ impl ColorMatrix {
             [0.0; 3],
         )
     }
-    /// 0 = asli, 1 = hitam-putih penuh.
+    /// 0 = original, 1 = fully grayscale.
     pub fn grayscale(g: f32) -> Self {
         Self::saturate(1.0 - g.clamp(0.0, 1.0))
     }
-    /// 0 = asli, 1 = sepia penuh.
+    /// 0 = original, 1 = full sepia.
     pub fn sepia(s: f32) -> Self {
         let s = s.clamp(0.0, 1.0);
         let i = 1.0 - s;
@@ -78,7 +78,7 @@ impl ColorMatrix {
             [0.0; 3],
         )
     }
-    /// Putar rona warna (derajat).
+    /// Rotate the hue (degrees).
     pub fn hue_rotate(deg: f32) -> Self {
         let (c, s) = (deg.to_radians().cos(), deg.to_radians().sin());
         Self::rgb(
@@ -90,13 +90,13 @@ impl ColorMatrix {
             [0.0; 3],
         )
     }
-    /// 0 = asli, 1 = negatif penuh.
+    /// 0 = original, 1 = full negative.
     pub fn invert(v: f32) -> Self {
         let k = 1.0 - 2.0 * v.clamp(0.0, 1.0);
         Self::rgb([k, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, k], [v.clamp(0.0, 1.0); 3])
     }
 
-    /// Gabungkan: hasilnya = terapkan `self` dulu, lalu `next`.
+    /// Combine: the result applies `self` first, then `next`.
     pub fn then(self, next: ColorMatrix) -> ColorMatrix {
         let (a, b) = (next.0, self.0);
         let mut o = [0.0f32; 20];
@@ -112,7 +112,7 @@ impl ColorMatrix {
         ColorMatrix(o)
     }
 
-    /// Terapkan ke satu warna RGBA (0..1, tidak premultiplied).
+    /// Apply to a single RGBA colour (0..1, non-premultiplied).
     pub fn apply(&self, px: [f32; 4]) -> [f32; 4] {
         let m = &self.0;
         std::array::from_fn(|r| {
@@ -121,7 +121,7 @@ impl ColorMatrix {
     }
 }
 
-/// Terapkan matriks warna ke pixmap premultiplied (paralel).
+/// Apply a colour matrix to a premultiplied pixmap (parallel).
 pub fn apply_color_matrix(pm: &mut Pixmap, m: &ColorMatrix) {
     pm.data_mut().par_chunks_mut(4 * 256).for_each(|chunk| {
         for p in chunk.chunks_exact_mut(4) {
@@ -139,10 +139,10 @@ pub fn apply_color_matrix(pm: &mut Pixmap, m: &ColorMatrix) {
     });
 }
 
-/// Blur gaussian in-place pada pixmap premultiplied.
+/// In-place gaussian blur on a premultiplied pixmap.
 ///
-/// Sigma besar dihitung pada salinan yang diperkecil lalu diperbesar kembali
-/// (hasil visual hampir sama, jauh lebih cepat). Baris diproses paralel.
+/// Large sigmas are computed on a downscaled copy and scaled back up
+/// (nearly the same visually, much faster). Rows are processed in parallel.
 pub fn gaussian_blur(pm: &mut Pixmap, sigma: f32) {
     if sigma < 0.3 {
         return;
@@ -164,12 +164,12 @@ pub fn gaussian_blur(pm: &mut Pixmap, sigma: f32) {
     pm.draw_pixmap(0, 0, small.as_ref(), &up, Transform::from_scale(1.0 / fx, 1.0 / fy), None);
 }
 
-/// Blur gaussian penuh-resolusi: 3 pass box blur horizontal, transpose, 3 pass lagi.
+/// Full-resolution gaussian blur: 3 horizontal box-blur passes, transpose, 3 more passes.
 pub fn blur_exact(pm: &mut Pixmap, sigma: f32) {
     if sigma < 0.3 {
         return;
     }
-    // Radius box untuk 3 pass agar variansnya ≈ sigma².
+    // Box radii for the 3 passes so the variance ≈ sigma².
     let r = (((4.0 * sigma * sigma + 1.0).sqrt() / 2.0) - 0.5).round().max(1.0) as usize;
     let (w, h) = (pm.width() as usize, pm.height() as usize);
     let data = pm.data_mut();
@@ -181,18 +181,18 @@ pub fn blur_exact(pm: &mut Pixmap, sigma: f32) {
     transpose(&b, data, h, w);
 }
 
-/// 3 pass box blur per baris (paralel). Hasil akhir ada di `buf`.
+/// 3 box-blur passes per row (parallel). The final result ends up in `buf`.
 fn blur_rows(buf: &mut [u8], tmp: &mut [u8], w: usize, _h: usize, r: usize) {
     let row = w * 4;
     for pass in 0..3 {
         let (src, dst): (&[u8], &mut [u8]) = if pass % 2 == 0 { (&*buf, &mut *tmp) } else { (&*tmp, &mut *buf) };
         dst.par_chunks_mut(row).zip(src.par_chunks(row)).for_each(|(d, s)| blur_line(s, d, 0, 4, w, r));
     }
-    // 3 pass ganjil → hasil di tmp; salin balik.
+    // An odd number of passes → the result is in tmp; copy it back.
     buf.copy_from_slice(tmp);
 }
 
-/// Transpose gambar RGBA w×h menjadi h×w.
+/// Transpose an RGBA w×h image into h×w.
 fn transpose(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
     dst.par_chunks_mut(h * 4).enumerate().for_each(|(x, out)| {
         for y in 0..h {
@@ -202,7 +202,7 @@ fn transpose(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
     });
 }
 
-/// Box blur satu baris/kolom: `n` piksel mulai `start` dengan jarak `stride` byte.
+/// Box-blur one row/column: `n` pixels starting at `start`, spaced `stride` bytes apart.
 fn blur_line(src: &[u8], dst: &mut [u8], start: usize, stride: usize, n: usize, r: usize) {
     let div = (2 * r + 1) as u32;
     let mut sum = [0u32; 4];
@@ -232,7 +232,7 @@ fn blur_line(src: &[u8], dst: &mut [u8], start: usize, stride: usize, n: usize, 
     }
 }
 
-/// Ganti warna semua piksel dengan `color`, mempertahankan alpha (untuk bayangan).
+/// Replace the colour of every pixel with `color`, keeping alpha (for shadows).
 pub fn tint(pm: &mut Pixmap, color: Color) {
     let ca = color.a as u32;
     for p in pm.data_mut().chunks_exact_mut(4) {
@@ -257,8 +257,8 @@ mod tests {
         for y in 15..26 { for x in 15..26 { let i = (y * 41 + x) * 4; pm2.data_mut()[i..i + 4].copy_from_slice(&[200, 100, 50, 255]); } }
         blur_exact(&mut pm2, 4.0);
         let d = pm2.data();
-        assert!(d[(20 * 41 + 10) * 4 + 3] > 0, "blur harus menyebar ke luar kotak");
-        assert!(d[(20 * 41 + 20) * 4 + 3] < 255, "pusat harus melemah");
+        assert!(d[(20 * 41 + 10) * 4 + 3] > 0, "blur must spread outside the box");
+        assert!(d[(20 * 41 + 20) * 4 + 3] < 255, "the centre must weaken");
         for p in d.chunks_exact(4) {
             assert!(p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]);
         }
@@ -277,7 +277,7 @@ mod more_tests {
         assert_eq!(ColorMatrix::invert(1.0).apply([0.2, 0.4, 0.6, 1.0]).map(|v| (v * 10.0).round()), [8.0, 6.0, 4.0, 10.0]);
         let h = ColorMatrix::hue_rotate(360.0).apply([0.3, 0.6, 0.9, 1.0]);
         assert!((h[0] - 0.3).abs() < 1e-3 && (h[2] - 0.9).abs() < 1e-3);
-        // Komposisi = terapkan berurutan.
+        // Composition = apply in sequence.
         let px = [0.3, 0.5, 0.7, 1.0];
         let a = ColorMatrix::contrast(1.5).then(ColorMatrix::brightness(0.8));
         let seq = ColorMatrix::brightness(0.8).apply(ColorMatrix::contrast(1.5).apply(px));
@@ -296,51 +296,51 @@ mod more_tests {
         gaussian_blur(&mut b, 16.0);
         let diff: u64 = a.data().iter().zip(b.data()).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64).sum();
         let avg = diff as f64 / a.data().len() as f64;
-        assert!(avg < 3.0, "selisih rata-rata {avg}");
+        assert!(avg < 3.0, "average difference {avg}");
     }
 }
 
 // ----------------------------------------------------------------------------
-// Transformasi 3D dengan perspektif (seperti CSS `perspective()` + `rotateX/Y()`)
+// 3D transforms with perspective (like CSS `perspective()` + `rotateX/Y()`)
 // ----------------------------------------------------------------------------
 
-/// Rotasi 3D sebuah layer di sekitar titik asal, dilihat dengan perspektif.
+/// 3D rotation of a layer around its origin, seen with perspective.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rotate3d {
-    /// Rotasi sumbu X (derajat): atas menjauh untuk nilai positif.
+    /// X-axis rotation (degrees): the top moves away for positive values.
     pub rx: f32,
-    /// Rotasi sumbu Y (derajat): kanan menjauh untuk nilai positif.
+    /// Y-axis rotation (degrees): the right side moves away for positive values.
     pub ry: f32,
-    /// Titik asal (pusat rotasi) di koordinat lokal.
+    /// Origin (rotation centre) in local coordinates.
     pub cx: f32,
     pub cy: f32,
-    /// Jarak pandang (px), seperti CSS `perspective`. Lebih kecil = lebih dramatis.
+    /// Viewing distance (px), like CSS `perspective`. Smaller = more dramatic.
     pub perspective: f32,
-    /// Geser sepanjang sumbu Z setelah rotasi (negatif = menjauh).
+    /// Shift along the Z axis after rotation (negative = away).
     pub tz: f32,
 }
 
 impl Rotate3d {
-    /// Proyeksikan titik (x, y, z=0) — koordinat sudah relatif ke kanvas.
+    /// Project the point (x, y, z=0) — coordinates are already relative to the canvas.
     pub fn project(&self, x: f32, y: f32, cx: f32, cy: f32, persp: f32) -> Option<(f32, f32)> {
         let (sy, cyr) = self.ry.to_radians().sin_cos();
         let (sx, cxr) = self.rx.to_radians().sin_cos();
         let (px, py) = (x - cx, y - cy);
-        // rotateY lalu rotateX (z positif = mendekati penonton).
+        // rotateY then rotateX (positive z = toward the viewer).
         let x1 = px * cyr;
         let z1 = -px * sy;
         let y2 = py * cxr - z1 * sx;
         let z2 = py * sx + z1 * cxr + self.tz;
         let d = persp - z2;
         if d <= 1.0 {
-            return None; // di belakang kamera
+            return None; // behind the camera
         }
         let s = persp / d;
         Some((cx + x1 * s, cy + y2 * s))
     }
 }
 
-/// Homografi 3×3 yang memetakan `from[i]` → `to[i]` (4 titik).
+/// 3×3 homography mapping `from[i]` → `to[i]` (4 points).
 pub fn homography(from: [(f32, f32); 4], to: [(f32, f32); 4]) -> Option<[f64; 9]> {
     let mut a = [[0f64; 9]; 8];
     for i in 0..4 {
@@ -349,7 +349,7 @@ pub fn homography(from: [(f32, f32); 4], to: [(f32, f32); 4]) -> Option<[f64; 9]
         a[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
         a[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
     }
-    // Eliminasi Gauss dengan pivot parsial.
+    // Gaussian elimination with partial pivoting.
     for c in 0..8 {
         let p = (c..8).max_by(|&i, &j| a[i][c].abs().partial_cmp(&a[j][c].abs()).unwrap())?;
         if a[p][c].abs() < 1e-12 {
@@ -377,9 +377,9 @@ fn apply_h(h: &[f64; 9], x: f64, y: f64) -> Option<(f64, f64)> {
     Some(((h[0] * x + h[1] * y + h[2]) / w, (h[3] * x + h[4] * y + h[5]) / w))
 }
 
-/// Gambar `src` (area `rect` = (x, y, w, h) di dalam src) ke `dst` sehingga sudut-sudutnya
-/// jatuh di `quad` (urutan: kiri-atas, kanan-atas, kanan-bawah, kiri-bawah).
-/// Sampling bilinear, src-over, baris diproses paralel.
+/// Draw `src` (area `rect` = (x, y, w, h) inside src) onto `dst` so that its corners
+/// land on `quad` (order: top-left, top-right, bottom-right, bottom-left).
+/// Bilinear sampling, src-over, rows processed in parallel.
 pub fn warp_quad(dst: &mut Pixmap, src: &Pixmap, rect: (f32, f32, f32, f32), quad: [(f32, f32); 4]) {
     let (rx, ry, rw, rh) = rect;
     let corners = [(rx, ry), (rx + rw, ry), (rx + rw, ry + rh), (rx, ry + rh)];
@@ -451,13 +451,13 @@ mod persp_tests {
     #[test]
     fn rotate_y_foreshortens_with_perspective() {
         let r = Rotate3d { rx: 0.0, ry: 60.0, cx: 0.0, cy: 0.0, perspective: 800.0, tz: 0.0 };
-        // Tepi kanan menjauh (lebih kecil), tepi kiri mendekat (lebih besar).
+        // The right edge recedes (smaller), the left edge approaches (larger).
         let (_, ytr) = r.project(150.0, -100.0, 100.0, 100.0, 800.0).unwrap();
         let (_, ytl) = r.project(50.0, -100.0, 100.0, 100.0, 800.0).unwrap();
-        assert!(ytr > ytl, "tepi kanan harus lebih pendek: {ytr} vs {ytl}");
+        assert!(ytr > ytl, "the right edge must be shorter: {ytr} vs {ytl}");
         let (x, _) = r.project(150.0, 100.0, 100.0, 100.0, 800.0).unwrap();
         assert!(x < 150.0 && x > 100.0);
-        // 0° = identitas.
+        // 0° = identity.
         let id = Rotate3d { ry: 0.0, ..r };
         assert_eq!(id.project(37.0, 12.0, 100.0, 100.0, 800.0), Some((37.0, 12.0)));
     }

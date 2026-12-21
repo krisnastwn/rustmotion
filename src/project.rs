@@ -1,4 +1,4 @@
-//! Komposisi, render video via ffmpeg, dan CLI.
+//! Compositions, video rendering via ffmpeg, and the CLI.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -16,20 +16,20 @@ use crate::node::{Color, Component, Node};
 use crate::render::draw;
 use crate::Ctx;
 
-/// Jenis prop (menentukan validasi & kontrol di Studio), seperti skema Zod di Remotion.
+/// Kind of prop (determines validation & the control in Studio), like a Zod schema in Remotion.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PropKind {
     Text,
-    /// Angka, opsional dengan batas & langkah (Studio menampilkan slider bila min & max ada).
+    /// Number, optionally with bounds & step (Studio shows a slider when both min & max are set).
     Number { min: Option<f32>, max: Option<f32>, step: f32 },
-    /// Warna hex `#rgb`, `#rrggbb`, atau `#rrggbbaa`.
+    /// Hex colour `#rgb`, `#rrggbb`, or `#rrggbbaa`.
     Color,
-    /// Salah satu dari pilihan.
+    /// One of several choices.
     Select(Vec<String>),
     Bool,
 }
 
-/// Definisi satu prop.
+/// Definition of a single prop.
 #[derive(Clone, Debug)]
 pub struct PropSpec {
     pub key: String,
@@ -38,50 +38,50 @@ pub struct PropSpec {
 }
 
 impl PropSpec {
-    /// Periksa nilai sesuai jenisnya.
+    /// Check a value against its kind.
     pub fn validate(&self, v: &str) -> Result<(), String> {
         let k = &self.key;
         match &self.kind {
             PropKind::Text => Ok(()),
             PropKind::Number { min, max, .. } => {
-                let n: f32 = v.trim().parse().map_err(|_| format!("prop '{k}' harus angka, bukan {v:?}"))?;
+                let n: f32 = v.trim().parse().map_err(|_| format!("prop '{k}' must be a number, not {v:?}"))?;
                 if !n.is_finite() {
-                    return Err(format!("prop '{k}' harus angka berhingga"));
+                    return Err(format!("prop '{k}' must be a finite number"));
                 }
                 if let Some(m) = min.filter(|m| n < *m) {
-                    return Err(format!("prop '{k}' = {n} di bawah minimum {m}"));
+                    return Err(format!("prop '{k}' = {n} is below the minimum {m}"));
                 }
                 if let Some(m) = max.filter(|m| n > *m) {
-                    return Err(format!("prop '{k}' = {n} di atas maksimum {m}"));
+                    return Err(format!("prop '{k}' = {n} is above the maximum {m}"));
                 }
                 Ok(())
             }
-            PropKind::Color => Color::parse(v).map(|_| ()).ok_or_else(|| format!("prop '{k}' harus warna hex (#rrggbb), bukan {v:?}")),
+            PropKind::Color => Color::parse(v).map(|_| ()).ok_or_else(|| format!("prop '{k}' must be a hex colour (#rrggbb), not {v:?}")),
             PropKind::Select(opts) => {
                 if opts.iter().any(|o| o == v) {
                     Ok(())
                 } else {
-                    Err(format!("prop '{k}' harus salah satu dari [{}], bukan {v:?}", opts.join(", ")))
+                    Err(format!("prop '{k}' must be one of [{}], not {v:?}", opts.join(", ")))
                 }
             }
             PropKind::Bool => match v {
                 "true" | "false" | "1" | "0" | "yes" | "no" => Ok(()),
-                _ => Err(format!("prop '{k}' harus true/false, bukan {v:?}")),
+                _ => Err(format!("prop '{k}' must be true/false, not {v:?}")),
             },
         }
     }
 }
 
-/// Metadata komposisi yang bisa dihitung dari props (seperti `calculateMetadata`).
+/// Composition metadata that can be computed from props (like `calculateMetadata`).
 #[derive(Clone, Debug)]
 pub struct Metadata {
     pub width: u32,
     pub height: u32,
     pub fps: f32,
     pub duration: i64,
-    /// Props final yang diterima komponen (boleh diubah/ditambah).
+    /// Final props received by the component (may be changed/extended).
     pub props: HashMap<String, String>,
-    /// Track audio (boleh diganti sesuai props, mis. lagu pilihan).
+    /// Audio tracks (may be replaced depending on props, e.g. a chosen song).
     pub audio: Vec<Audio>,
 }
 
@@ -92,7 +92,7 @@ impl Metadata {
     pub fn prop_f32(&self, key: &str) -> f32 {
         self.prop(key).and_then(|v| v.trim().parse().ok()).unwrap_or(0.0)
     }
-    /// Konversi detik ke frame dengan fps saat ini.
+    /// Convert seconds to frames at the current fps.
     pub fn seconds(&self, s: f32) -> i64 {
         (s * self.fps).round() as i64
     }
@@ -100,7 +100,7 @@ impl Metadata {
 
 pub type MetadataFn = Arc<dyn Fn(Metadata) -> Metadata + Send + Sync>;
 
-/// Satu video yang bisa dirender (seperti `<Composition>` di Remotion).
+/// A single renderable video (like `<Composition>` in Remotion).
 #[derive(Clone)]
 pub struct Composition {
     pub id: String,
@@ -110,7 +110,7 @@ pub struct Composition {
     pub duration: i64,
     pub background: Color,
     pub default_props: HashMap<String, String>,
-    /// Definisi props berurutan (untuk validasi & kontrol Studio).
+    /// Ordered prop definitions (for validation & Studio controls).
     pub schema: Vec<PropSpec>,
     pub audio: Vec<Audio>,
     pub component: Component,
@@ -157,12 +157,12 @@ impl Composition {
         self
     }
 
-    /// Prop teks dengan nilai default; bisa ditimpa via `--prop key=value`.
+    /// Text prop with a default value; can be overridden via `--prop key=value`.
     pub fn prop(self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.spec(key, PropKind::Text, value.into())
     }
 
-    /// Prop angka (`ctx.prop_f32`). `min`/`max` divalidasi; Studio menampilkan slider.
+    /// Number prop (`ctx.prop_f32`). `min`/`max` are validated; Studio shows a slider.
     pub fn prop_number(self, key: impl Into<String>, default: f32, min: Option<f32>, max: Option<f32>) -> Self {
         let step = match (min, max) {
             (Some(a), Some(b)) if (b - a) <= 1.0 => 0.01,
@@ -172,37 +172,37 @@ impl Composition {
         self.spec(key, PropKind::Number { min, max, step }, format!("{default}"))
     }
 
-    /// Prop warna hex (`ctx.prop_color`). Studio menampilkan pemilih warna.
+    /// Hex colour prop (`ctx.prop_color`). Studio shows a colour picker.
     pub fn prop_color(self, key: impl Into<String>, default: &str) -> Self {
-        assert!(Color::parse(default).is_some(), "warna default tidak valid: {default}");
+        assert!(Color::parse(default).is_some(), "invalid default colour: {default}");
         self.spec(key, PropKind::Color, default.to_string())
     }
 
-    /// Prop pilihan. Studio menampilkan dropdown.
+    /// Choice prop. Studio shows a dropdown.
     pub fn prop_select(self, key: impl Into<String>, default: &str, options: &[&str]) -> Self {
         let opts: Vec<String> = options.iter().map(|s| s.to_string()).collect();
-        assert!(opts.iter().any(|o| o == default), "default '{default}' tidak ada di pilihan");
+        assert!(opts.iter().any(|o| o == default), "default '{default}' is not among the options");
         self.spec(key, PropKind::Select(opts), default.to_string())
     }
 
-    /// Prop boolean (`ctx.prop_bool`). Studio menampilkan checkbox.
+    /// Boolean prop (`ctx.prop_bool`). Studio shows a checkbox.
     pub fn prop_bool(self, key: impl Into<String>, default: bool) -> Self {
         self.spec(key, PropKind::Bool, default.to_string())
     }
 
-    /// Hitung ukuran/fps/durasi/props/audio dari props sebelum render
-    /// (seperti `calculateMetadata` di Remotion). Dipanggil sekali per render,
-    /// dan oleh Studio setiap props berubah — buat tetap cepat (pakai cache bila perlu).
+    /// Compute size/fps/duration/props/audio from props before rendering
+    /// (like `calculateMetadata` in Remotion). Called once per render,
+    /// and by Studio every time props change — keep it fast (use a cache if needed).
     ///
     /// ```
     /// use rustmotion::prelude::*;
-    /// let c = Composition::new("Judul", 1280, 720, 30.0, 60, |_| Node::Empty)
-    ///     .prop_number("detik", 2.0, Some(1.0), Some(10.0))
+    /// let c = Composition::new("Title", 1280, 720, 30.0, 60, |_| Node::Empty)
+    ///     .prop_number("seconds", 2.0, Some(1.0), Some(10.0))
     ///     .calculate_metadata(|mut m| {
-    ///         m.duration = m.seconds(m.prop_f32("detik"));
+    ///         m.duration = m.seconds(m.prop_f32("seconds"));
     ///         m
     ///     });
-    /// let props = [("detik".to_string(), "4".to_string())].into();
+    /// let props = [("seconds".to_string(), "4".to_string())].into();
     /// let (r, _) = c.resolve(&props).unwrap();
     /// assert_eq!(r.duration, 120);
     /// ```
@@ -211,8 +211,8 @@ impl Composition {
         self
     }
 
-    /// Gabungkan props, validasi, lalu terapkan `calculate_metadata`.
-    /// Hasilnya komposisi siap render (metadata final) + props final.
+    /// Merge props, validate, then apply `calculate_metadata`.
+    /// The result is a render-ready composition (final metadata) + the final props.
     pub fn resolve(&self, overrides: &HashMap<String, String>) -> Result<(Composition, Arc<HashMap<String, String>>), String> {
         let mut props = self.default_props.clone();
         props.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -225,13 +225,13 @@ impl Composition {
         if let Some(f) = &self.metadata {
             let m = f(Metadata { width: c.width, height: c.height, fps: c.fps, duration: c.duration, props, audio: c.audio.clone() });
             if m.width == 0 || m.height == 0 {
-                return Err(format!("calculate_metadata: ukuran {}x{} tidak valid", m.width, m.height));
+                return Err(format!("calculate_metadata: invalid size {}x{}", m.width, m.height));
             }
             if !(m.fps > 0.0) {
-                return Err(format!("calculate_metadata: fps {} tidak valid", m.fps));
+                return Err(format!("calculate_metadata: invalid fps {}", m.fps));
             }
             if m.duration < 1 {
-                return Err(format!("calculate_metadata: durasi {} frame tidak valid", m.duration));
+                return Err(format!("calculate_metadata: invalid duration of {} frames", m.duration));
             }
             (c.width, c.height, c.fps, c.duration, c.audio) = (m.width, m.height, m.fps, m.duration, m.audio);
             props = m.props;
@@ -241,7 +241,7 @@ impl Composition {
         Ok((c, Arc::new(props)))
     }
 
-    /// Tambahkan track audio (lihat [`Audio`]).
+    /// Add an audio track (see [`Audio`]).
     pub fn audio(mut self, a: Audio) -> Self {
         self.audio.push(a);
         self
@@ -261,11 +261,11 @@ impl Composition {
         self.render_scaled(frame, props, 1.0)
     }
 
-    /// Render dengan faktor skala (mis. 0.5 untuk preview yang lebih cepat).
+    /// Render with a scale factor (e.g. 0.5 for a faster preview).
     pub fn render_scaled(&self, frame: i64, props: &Arc<HashMap<String, String>>, scale: f32) -> Pixmap {
         let w = ((self.width as f32 * scale).round() as u32).max(1);
         let h = ((self.height as f32 * scale).round() as u32).max(1);
-        let mut pm = Pixmap::new(w, h).expect("ukuran kanvas tidak valid");
+        let mut pm = Pixmap::new(w, h).expect("invalid canvas size");
         let bg = self.background;
         pm.fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a));
         let ctx = self.ctx(frame, props);
@@ -274,8 +274,8 @@ impl Composition {
         pm
     }
 
-    /// Render satu frame jadi `Pixmap` (RGBA premultiplied).
-    /// Props tidak divalidasi di sini (pakai [`Composition::resolve`] untuk itu).
+    /// Render one frame into a `Pixmap` (premultiplied RGBA).
+    /// Props are not validated here (use [`Composition::resolve`] for that).
     pub fn render_frame(&self, frame: i64, props: &HashMap<String, String>) -> Pixmap {
         match self.resolve(props) {
             Ok((c, p)) => c.render_with(frame, &p),
@@ -283,17 +283,17 @@ impl Composition {
         }
     }
 
-    /// Simpan satu frame sebagai PNG.
+    /// Save one frame as a PNG.
     pub fn render_still(&self, frame: i64, props: &HashMap<String, String>, out: &Path) -> Result<(), String> {
         let (c, p) = self.resolve(props)?;
         if frame < 0 || frame >= c.duration {
-            return Err(format!("frame {frame} di luar durasi ({} frame)", c.duration));
+            return Err(format!("frame {frame} is outside the duration ({} frames)", c.duration));
         }
         c.render_with(frame, &p).save_png(out).map_err(|e| e.to_string())
     }
 
-    /// Render rentang frame ke file: video (mp4/mov/mkv/webm/gif), deretan PNG, atau audio saja.
-    /// Format ditebak dari ekstensi output, atau dipilih dengan `opts.codec`.
+    /// Render a frame range to a file: video (mp4/mov/mkv/webm/gif), PNG sequence, or audio only.
+    /// The format is guessed from the output extension, or chosen with `opts.codec`.
     pub fn render_video(&self, opts: &RenderOptions) -> Result<(), String> {
         let (c, props) = self.resolve(&opts.props)?;
         c.render_resolved(opts, &props)
@@ -302,7 +302,7 @@ impl Composition {
     fn render_resolved(&self, opts: &RenderOptions, props: &Arc<HashMap<String, String>>) -> Result<(), String> {
         let (start, end) = opts.frames.unwrap_or((0, self.duration - 1));
         if start > end || end >= self.duration || start < 0 {
-            return Err(format!("rentang frame {start}-{end} tidak valid (durasi {})", self.duration));
+            return Err(format!("frame range {start}-{end} is invalid (duration {})", self.duration));
         }
         let transparent = self.background.a < 255;
         let codec = opts.codec.unwrap_or_else(|| Codec::from_path(&opts.output, transparent));
@@ -315,7 +315,7 @@ impl Composition {
 
         let mut args: Vec<String> = ["-y", "-loglevel", "error"].map(String::from).to_vec();
         if audio_only {
-            // Trek senyap sepanjang komposisi sebagai dasar campuran.
+            // A silent track the length of the composition as the base of the mix.
             let full = self.duration as f32 / self.fps;
             args.extend(["-f", "lavfi", "-t", &format!("{full:.4}"), "-i", "anullsrc=r=44100:cl=stereo"].map(String::from));
         } else {
@@ -324,8 +324,8 @@ impl Composition {
         }
         let mut temp_files = Vec::new();
         if codec.has_audio() && (audio_only || !self.audio.is_empty()) {
-            // Campur dengan timing asli komposisi (fade, volume_fn tetap utuh), lalu potong
-            // hasil campurannya ke rentang yang dirender — identik dengan potongan render penuh.
+            // Mix with the composition's original timing (fades and volume_fn stay intact), then cut
+            // the mix to the rendered range — identical to a slice of the full render.
             let (inputs, filter, temps) = audio::ffmpeg_args(&self.audio, self.fps, self.duration, audio_only, start as f32 / self.fps);
             temp_files = temps;
             if let Some(filter) = filter {
@@ -348,7 +348,7 @@ impl Composition {
             .args(&args)
             .stdin(if audio_only { Stdio::null() } else { Stdio::piped() })
             .spawn()
-            .map_err(|e| format!("gagal menjalankan ffmpeg ({}): {e}", opts.ffmpeg))?;
+            .map_err(|e| format!("failed to run ffmpeg ({}): {e}", opts.ffmpeg))?;
 
         let result = if audio_only { Ok(()) } else { self.pipe_frames(&mut child, opts, props, start, end, transparent) };
         if result.is_err() {
@@ -365,7 +365,7 @@ impl Composition {
             eprintln!();
         }
         if !status.success() {
-            return Err(format!("ffmpeg keluar dengan status {status}"));
+            return Err(format!("ffmpeg exited with status {status}"));
         }
         if audio_only {
             self.progress(opts, 1, 1, Instant::now());
@@ -383,7 +383,7 @@ impl Composition {
         }
         if !opts.quiet {
             eprint!(
-                "\r  Rendering {}: {done}/{total} frame ({:.0}%) — {:.1} fps   ",
+                "\r  Rendering {}: {done}/{total} frames ({:.0}%) — {:.1} fps   ",
                 self.id,
                 done as f32 / total as f32 * 100.0,
                 done as f32 / t0.elapsed().as_secs_f32().max(1e-3)
@@ -391,9 +391,9 @@ impl Composition {
         }
     }
 
-    /// Render paralel per potongan, kirim berurutan ke stdin ffmpeg.
+    /// Render in parallel per chunk, sending frames in order to ffmpeg's stdin.
     fn pipe_frames(&self, child: &mut std::process::Child, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, start: i64, end: i64, transparent: bool) -> Result<(), String> {
-        let mut stdin = child.stdin.take().ok_or("stdin ffmpeg tidak tersedia")?;
+        let mut stdin = child.stdin.take().ok_or("ffmpeg stdin is not available")?;
         let pool = self.pool(opts)?;
         let chunk = (pool.current_num_threads() * 4) as i64;
         let t0 = Instant::now();
@@ -414,7 +414,7 @@ impl Composition {
                     .collect()
             });
             for pm in &frames {
-                stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg berhenti: {e}"))?;
+                stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg stopped: {e}"))?;
             }
             self.progress(opts, upto - start + 1, end - start + 1, t0);
             f = upto + 1;
@@ -422,7 +422,7 @@ impl Composition {
         Ok(())
     }
 
-    /// Tulis setiap frame sebagai PNG (dengan alpha). Nama file memakai nomor frame asli.
+    /// Write each frame as a PNG (with alpha). File names use the original frame number.
     fn render_png_sequence(&self, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, start: i64, end: i64) -> Result<(), String> {
         let pattern = png_pattern(&opts.output);
         if let Some(dir) = Path::new(&format_frame(&pattern, 0)).parent() {
@@ -449,8 +449,8 @@ impl Composition {
         if !opts.quiet {
             eprintln!();
         }
-        // Deretan PNG tidak bisa membawa audio: tulis audio.wav di folder yang sama
-        // (durasi & awalnya sama dengan rentang frame yang dirender).
+        // A PNG sequence can't carry audio: write audio.wav in the same folder
+        // (same start and duration as the rendered frame range).
         if !self.audio.is_empty() && opts.sequence_audio {
             let dir = Path::new(&format_frame(&pattern, 0)).parent().map(Path::to_path_buf).unwrap_or_default();
             let wav = dir.join("audio.wav");
@@ -463,7 +463,7 @@ impl Composition {
     }
 }
 
-/// Ubah RGBA premultiplied → RGBA biasa (yang diharapkan ffmpeg untuk input `rgba`).
+/// Convert premultiplied RGBA → plain RGBA (what ffmpeg expects for `rgba` input).
 fn demultiply(pm: &mut Pixmap) {
     for p in pm.data_mut().chunks_exact_mut(4) {
         let a = p[3] as u32;
@@ -475,8 +475,8 @@ fn demultiply(pm: &mut Pixmap) {
     }
 }
 
-/// Tentukan pola nama file PNG: `dir/` → `dir/frame-%05d.png`; `x.png` → `x-%05d.png`;
-/// pola dengan `%0Nd` dipakai apa adanya.
+/// Determine the PNG file name pattern: `dir/` → `dir/frame-%05d.png`; `x.png` → `x-%05d.png`;
+/// a pattern with `%0Nd` is used as-is.
 fn png_pattern(out: &Path) -> String {
     let s = out.to_string_lossy().into_owned();
     if s.contains('%') {
@@ -489,7 +489,7 @@ fn png_pattern(out: &Path) -> String {
     format!("{stem}-%05d.png")
 }
 
-/// Isi `%0Nd` / `%d` dengan nomor frame.
+/// Fill in `%0Nd` / `%d` with the frame number.
 fn format_frame(pattern: &str, frame: i64) -> String {
     let Some(i) = pattern.find('%') else { return pattern.to_string() };
     let rest = &pattern[i + 1..];
@@ -501,21 +501,21 @@ fn format_frame(pattern: &str, frame: i64) -> String {
     format!("{}{:0width$}{}", &pattern[..i], frame, &rest[digits.len() + 1..], width = width)
 }
 
-/// Codec/format output.
+/// Output codec/format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
     H264,
     H265,
     /// ProRes 422 HQ.
     ProRes,
-    /// ProRes 4444 dengan alpha (video transparan).
+    /// ProRes 4444 with alpha (transparent video).
     ProRes4444,
-    /// VP8 (webm), mendukung alpha.
+    /// VP8 (webm), supports alpha.
     Vp8,
-    /// VP9 (webm), mendukung alpha.
+    /// VP9 (webm), supports alpha.
     Vp9,
     Gif,
-    /// Satu PNG per frame (dengan alpha).
+    /// One PNG per frame (with alpha).
     PngSequence,
     Mp3,
     Aac,
@@ -540,7 +540,7 @@ impl Codec {
         })
     }
 
-    /// Tebak dari ekstensi. `.mov` memakai ProRes 4444 bila latar transparan.
+    /// Guess from the extension. `.mov` uses ProRes 4444 when the background is transparent.
     pub fn from_path(p: &Path, transparent: bool) -> Codec {
         let s = p.to_string_lossy();
         if s.ends_with('/') || s.contains('%') {
@@ -567,7 +567,7 @@ impl Codec {
         !matches!(self, Codec::Gif | Codec::PngSequence)
     }
 
-    /// Apakah codec ini bisa menyimpan transparansi.
+    /// Whether this codec can store transparency.
     pub fn supports_alpha(self) -> bool {
         matches!(self, Codec::ProRes4444 | Codec::Vp8 | Codec::Vp9 | Codec::PngSequence | Codec::Gif)
     }
@@ -598,35 +598,35 @@ impl Codec {
     }
 }
 
-/// Progres render, dikirim ke [`RenderOptions::on_progress`].
+/// Render progress, sent to [`RenderOptions::on_progress`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RenderProgress {
     pub done: i64,
     pub total: i64,
-    /// Kecepatan render rata-rata (frame/detik).
+    /// Average render speed (frames/second).
     pub fps: f32,
 }
 
 pub type ProgressFn = Arc<dyn Fn(RenderProgress) + Send + Sync>;
 
-/// Opsi untuk [`Composition::render_video`].
+/// Options for [`Composition::render_video`].
 #[derive(Clone)]
 pub struct RenderOptions {
     pub output: PathBuf,
-    /// Rentang frame inklusif; `None` = semua.
+    /// Inclusive frame range; `None` = all.
     pub frames: Option<(i64, i64)>,
     pub props: HashMap<String, String>,
-    /// Jumlah thread; `None` = semua core.
+    /// Number of threads; `None` = all cores.
     pub concurrency: Option<usize>,
-    /// Paksa codec tertentu; `None` = tebak dari ekstensi output.
+    /// Force a particular codec; `None` = guess from the output extension.
     pub codec: Option<Codec>,
-    /// Untuk deretan PNG: tulis juga `audio.wav` di folder yang sama (default: ya).
+    /// For PNG sequences: also write `audio.wav` in the same folder (default: yes).
     pub sequence_audio: bool,
     pub ffmpeg: String,
     pub quiet: bool,
-    /// Dipanggil setelah setiap potongan frame selesai.
+    /// Called after each chunk of frames completes.
     pub on_progress: Option<ProgressFn>,
-    /// Set ke `true` untuk membatalkan render yang sedang berjalan.
+    /// Set to `true` to cancel a running render.
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -663,7 +663,7 @@ impl RenderOptions {
         }
     }
 
-    /// Callback progres.
+    /// Progress callback.
     pub fn on_progress(mut self, f: impl Fn(RenderProgress) + Send + Sync + 'static) -> Self {
         self.on_progress = Some(Arc::new(f));
         self
@@ -677,24 +677,24 @@ impl RenderOptions {
     }
 }
 
-/// Kumpulan komposisi + CLI (seperti `Root.tsx` + `npx remotion render`).
+/// A set of compositions + the CLI (like `Root.tsx` + `npx remotion render`).
 #[derive(Default)]
 pub struct Project {
     pub compositions: Vec<Composition>,
 }
 
 const USAGE: &str = "\
-Pemakaian:
+Usage:
   <bin> list
   <bin> render <id> [output] [--codec C] [--frames A-B] [--prop k=v]... [--concurrency N]
-         output: .mp4 .mkv (H.264) · .mov (ProRes; 4444+alpha jika latar transparan) · .webm (VP9)
-                 .gif · folder/ atau x-%05d.png (deretan PNG) · .mp3 .m4a .wav (audio saja)
+         output: .mp4 .mkv (H.264) · .mov (ProRes; 4444+alpha if the background is transparent) · .webm (VP9)
+                 .gif · folder/ or x-%05d.png (PNG sequence) · .mp3 .m4a .wav (audio only)
          codec : h264 h265 prores prores4444 vp8 vp9 gif png mp3 aac wav
-         PNG   : audio ditulis ke <folder>/audio.wav (matikan dengan --no-audio)
+         PNG   : audio is written to <folder>/audio.wav (disable with --no-audio)
   <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
-  <bin> all    [folder]            render semua komposisi ke folder (default: out/)
+  <bin> all    [folder]            render all compositions to a folder (default: out/)
   <bin> studio [--port 3000] [--no-watch] [--build \"cargo build ...\"]
-                                   preview interaktif di browser (hot reload otomatis)";
+                                   interactive browser preview (automatic hot reload)";
 
 impl Project {
     pub fn new() -> Self {
@@ -710,7 +710,7 @@ impl Project {
         self.compositions.iter().find(|c| c.id == id)
     }
 
-    /// Jalankan CLI dengan argumen proses.
+    /// Run the CLI with the process arguments.
     pub fn run(self) {
         let args: Vec<String> = std::env::args().skip(1).collect();
         if let Err(e) = self.run_with(&args) {
@@ -732,22 +732,22 @@ impl Project {
         let mut build_cmd: Option<String> = None;
         let mut it = args.iter();
         while let Some(a) = it.next() {
-            let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} butuh nilai"));
+            let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
             match a.as_str() {
                 "--prop" | "-p" => {
                     let kv = val(a)?;
-                    let (k, v) = kv.split_once('=').ok_or("format --prop harus key=value")?;
+                    let (k, v) = kv.split_once('=').ok_or("--prop format must be key=value")?;
                     props.insert(k.to_string(), v.to_string());
                 }
                 "--frames" => {
                     let r = val(a)?;
-                    let (s, e) = r.split_once('-').ok_or("format --frames harus A-B")?;
-                    frames = Some((s.parse().map_err(|_| "frame awal bukan angka")?, e.parse().map_err(|_| "frame akhir bukan angka")?));
+                    let (s, e) = r.split_once('-').ok_or("--frames format must be A-B")?;
+                    frames = Some((s.parse().map_err(|_| "start frame is not a number")?, e.parse().map_err(|_| "end frame is not a number")?));
                 }
-                "--frame" => frame = val(a)?.parse().map_err(|_| "--frame bukan angka")?,
+                "--frame" => frame = val(a)?.parse().map_err(|_| "--frame is not a number")?,
                 "--codec" => {
                     let c = val(a)?;
-                    codec = Some(Codec::from_name(&c).ok_or_else(|| format!("codec tidak dikenal: {c}"))?);
+                    codec = Some(Codec::from_name(&c).ok_or_else(|| format!("unknown codec: {c}"))?);
                 }
                 "--no-watch" => watch = false,
                 "--no-audio" => sequence_audio = false,
@@ -762,28 +762,28 @@ impl Project {
             }
         }
         let comp = |id: Option<&String>| -> Result<&Composition, String> {
-            let id = id.ok_or("id komposisi wajib diisi")?;
-            self.get(id).ok_or_else(|| format!("komposisi '{id}' tidak ada (coba `list`)"))
+            let id = id.ok_or("composition id is required")?;
+            self.get(id).ok_or_else(|| format!("composition '{id}' does not exist (try `list`)"))
         };
         match positional.first().map(String::as_str) {
             None | Some("list") => {
-                println!("Komposisi:");
+                println!("Compositions:");
                 for c in &self.compositions {
                     let r = c.resolve(&props).map(|r| r.0);
                     let c2 = r.as_ref().unwrap_or(c);
                     println!(
-                        "  {:<16} {}x{} @ {}fps, {} frame ({:.2}s)",
+                        "  {:<16} {}x{} @ {}fps, {} frames ({:.2}s)",
                         c.id, c2.width, c2.height, c2.fps, c2.duration, c2.duration as f32 / c2.fps
                     );
                     for s in &c.schema {
                         let kind = match &s.kind {
-                            PropKind::Text => "teks".to_string(),
+                            PropKind::Text => "text".to_string(),
                             PropKind::Number { min, max, .. } => match (min, max) {
-                                (Some(a), Some(b)) => format!("angka {a}..{b}"),
-                                _ => "angka".into(),
+                                (Some(a), Some(b)) => format!("number {a}..{b}"),
+                                _ => "number".into(),
                             },
-                            PropKind::Color => "warna".into(),
-                            PropKind::Select(o) => format!("pilihan: {}", o.join("|")),
+                            PropKind::Color => "colour".into(),
+                            PropKind::Select(o) => format!("choice: {}", o.join("|")),
                             PropKind::Bool => "bool".into(),
                         };
                         println!("      --prop {:<34} ({kind})", format!("{}={}", s.key, s.default));
@@ -836,13 +836,13 @@ impl Project {
                     Some(b) if watch && !is_child && !b.is_empty() && Path::new("Cargo.toml").exists() => studio::supervise(port, b, roots),
                     _ => {
                         if watch && !is_child {
-                            eprintln!("  (hot reload nonaktif: jalankan dari folder proyek Cargo, atau beri --build \"cargo build ...\")");
+                            eprintln!("  (hot reload disabled: run from a Cargo project folder, or pass --build \"cargo build ...\")");
                         }
                         studio::serve(self, port)
                     }
                 }
             }
-            Some(other) => Err(format!("perintah tidak dikenal: {other}")),
+            Some(other) => Err(format!("unknown command: {other}")),
         }
     }
 }
