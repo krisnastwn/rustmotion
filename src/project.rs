@@ -119,6 +119,7 @@ impl Composition {
         .map(String::from)
         .collect();
         args.extend(["-s".into(), format!("{}x{}", self.width, self.height), "-r".into(), format!("{}", self.fps), "-i".into(), "-".into()]);
+        let mut temp_files = Vec::new();
         // Audio: hanya untuk format yang mendukung, dan hanya jika merender dari frame 0
         // (untuk rentang parsial, audio digeser agar tetap sinkron).
         let with_audio = ext != "gif" && !self.audio.is_empty();
@@ -133,10 +134,12 @@ impl Composition {
                     a.trim_start += cut as f32 / self.fps;
                     a.duration = Some(a.end(self.duration) - a.from - cut);
                     a.from = (a.from - start).max(0);
+                    a.volume_offset += cut;
                     a
                 })
                 .collect();
-            let (inputs, filter) = audio::ffmpeg_args(&shifted, self.fps, end - start + 1);
+            let (inputs, filter, temps) = audio::ffmpeg_args(&shifted, self.fps, end - start + 1);
+            temp_files = temps;
             if let Some(filter) = filter {
                 args.extend(inputs);
                 args.extend(["-filter_complex".into(), filter, "-map".into(), "0:v".into(), "-map".into(), "[aout]".into()]);
@@ -187,7 +190,12 @@ impl Composition {
             f = upto + 1;
         }
         drop(stdin);
-        let status = child.wait().map_err(|e| e.to_string())?;
+        let status = child.wait().map_err(|e| e.to_string());
+        for f in &temp_files {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_dir(".rustmotion-tmp");
+        let status = status?;
         if !opts.quiet {
             eprintln!();
         }
@@ -229,7 +237,8 @@ Pemakaian:
   <bin> render <id> [output.mp4|.webm|.gif] [--frames A-B] [--prop k=v]... [--concurrency N]
   <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
   <bin> all    [folder]            render semua komposisi ke folder (default: out/)
-  <bin> studio [--port 3000]       buka preview interaktif di browser";
+  <bin> studio [--port 3000] [--no-watch] [--build \"cargo build ...\"]
+                                   preview interaktif di browser (hot reload otomatis)";
 
 impl Project {
     pub fn new() -> Self {
@@ -261,6 +270,8 @@ impl Project {
         let mut frame = 0i64;
         let mut concurrency = None;
         let mut port = 3000u16;
+        let mut watch = true;
+        let mut build_cmd: Option<String> = None;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} butuh nilai"));
@@ -276,6 +287,8 @@ impl Project {
                     frames = Some((s.parse().map_err(|_| "frame awal bukan angka")?, e.parse().map_err(|_| "frame akhir bukan angka")?));
                 }
                 "--frame" => frame = val(a)?.parse().map_err(|_| "--frame bukan angka")?,
+                "--no-watch" => watch = false,
+                "--build" => build_cmd = Some(val(a)?),
                 "--port" => port = val(a)?.parse().map_err(|_| "--port bukan angka")?,
                 "--concurrency" => concurrency = Some(val(a)?.parse().map_err(|_| "--concurrency bukan angka")?),
                 "-h" | "--help" => {
@@ -327,7 +340,27 @@ impl Project {
                 }
                 Ok(())
             }
-            Some("studio") => crate::studio::serve(self, port),
+            Some("studio") => {
+                use crate::studio;
+                let is_child = std::env::var_os(studio::CHILD_ENV).is_some();
+                let build = build_cmd
+                    .map(|b| b.split_whitespace().map(String::from).collect::<Vec<_>>())
+                    .or_else(|| std::env::current_exe().ok().and_then(|e| studio::infer_build_command(&e)));
+                let roots: Vec<PathBuf> = ["src", "examples", "benches", "Cargo.toml", "assets"]
+                    .iter()
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+                    .collect();
+                match build {
+                    Some(b) if watch && !is_child && !b.is_empty() && Path::new("Cargo.toml").exists() => studio::supervise(port, b, roots),
+                    _ => {
+                        if watch && !is_child {
+                            eprintln!("  (hot reload nonaktif: jalankan dari folder proyek Cargo, atau beri --build \"cargo build ...\")");
+                        }
+                        studio::serve(self, port)
+                    }
+                }
+            }
             Some(other) => Err(format!("perintah tidak dikenal: {other}")),
         }
     }

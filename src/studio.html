@@ -51,12 +51,21 @@
     font-size: 10px; line-height: 12px; padding: 0 4px; white-space: nowrap; overflow: hidden; color: #bae6fd; }
   .kbd { color: var(--muted); font-size: 11px; margin-left: auto; }
   .empty { color: var(--muted); }
+  .banner { position: absolute; left: 20px; right: 20px; top: 12px; z-index: 5; border-radius: 8px; padding: 10px 14px;
+    font-size: 12px; display: none; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+  .banner.show { display: block; }
+  .banner.building { background: #1e293b; border: 1px solid #334155; color: #cbd5e1; }
+  .banner.error { background: #2a0f12; border: 1px solid #7f1d1d; color: #fecaca; max-height: 60%; overflow: auto; }
+  .banner.offline { background: #1f1a0b; border: 1px solid #713f12; color: #fde68a; }
+  .banner pre { margin: 8px 0 0; white-space: pre-wrap; font: 11px/1.45 ui-monospace, monospace; }
+  .live { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #22c55e; margin-left: auto; }
+  .live.off { background: #475569; }
 </style>
 </head>
 <body>
 <div class="app">
   <aside>
-    <div class="brand"><i></i> rustmotion studio</div>
+    <div class="brand"><i></i> rustmotion studio <span class="live off" id="live" title="hot reload"></span></div>
     <h3>Komposisi</h3>
     <ul class="comps" id="comps"></ul>
     <h3>Props</h3>
@@ -71,6 +80,7 @@
     </div>
   </aside>
   <main>
+    <div class="banner" id="banner"></div>
     <canvas id="view"></canvas>
     <div class="hud" id="hud"></div>
   </main>
@@ -190,7 +200,7 @@ function buildAudio() {
 }
 function gainAt(t, f) {
   const fps = S.comp.fps, local = (f - t.from) / fps, len = (t.end - t.from) / fps;
-  let gn = t.volume;
+  let gn = t.volumes[Math.max(0, Math.min(t.volumes.length - 1, f - t.from))] ?? 1;
   if (t.fadeIn > 0) gn *= Math.min(1, local / t.fadeIn);
   if (t.fadeOut > 0) gn *= Math.min(1, (len - local) / t.fadeOut);
   return Math.max(0, Math.min(1, gn));
@@ -228,9 +238,13 @@ function tick(now) {
 }
 
 // ---------- UI ----------
-function selectComp(c) {
+function selectComp(c, keep) {
   pause();
-  S.comp = c; S.frame = 0; S.props = { ...c.props };
+  const prevProps = S.props;
+  S.comp = c; S.frame = keep ? Math.min(keep.frame, c.duration - 1) : 0;
+  S.props = { ...c.props };
+  // Saat hot reload, pertahankan props yang sudah diedit.
+  if (keep) for (const k of Object.keys(S.props)) if (k in prevProps) S.props[k] = prevProps[k];
   S.cache.forEach(b => b.close()); S.cache.clear();
   document.querySelectorAll('.comps li').forEach(li => li.classList.toggle('active', li.dataset.id === c.id));
   $('scrub').max = c.duration - 1;
@@ -247,18 +261,53 @@ function selectComp(c) {
   buildAudio(); pump(); draw();
 }
 
-async function init() {
+async function loadComps(keep) {
   S.comps = await (await fetch('/api/compositions')).json();
-  const ul = $('comps');
+  const ul = $('comps'); ul.innerHTML = '';
   for (const c of S.comps) {
     const li = document.createElement('li'); li.dataset.id = c.id;
     li.innerHTML = `${c.id}<small>${c.width}×${c.height} · ${c.fps}fps · ${(c.duration / c.fps).toFixed(1)}s</small>`;
     li.onclick = () => selectComp(c);
     ul.appendChild(li);
   }
-  const want = decodeURIComponent(location.hash.slice(1));
-  if (S.comps.length) selectComp(S.comps.find(c => c.id === want) || S.comps[0]);
+  const want = keep ? keep.id : decodeURIComponent(location.hash.slice(1));
+  if (S.comps.length) selectComp(S.comps.find(c => c.id === want) || S.comps[0], keep);
+}
+
+// ---------- hot reload ----------
+let serverId = null;
+function banner(kind, html) {
+  const b = $('banner');
+  b.className = 'banner' + (kind ? ' show ' + kind : '');
+  b.innerHTML = html || '';
+}
+function esc(s) { return s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c])); }
+async function pollStatus() {
+  try {
+    const st = await (await fetch('/api/status', { cache: 'no-store' })).json();
+    $('live').classList.toggle('off', !st.watching);
+    if (serverId && st.server !== serverId) {
+      const keep = S.comp ? { id: S.comp.id, frame: S.frame } : null;
+      const wasPlaying = S.playing;
+      S.cache.forEach(b => b.close()); S.cache.clear();
+      await loadComps(keep);
+      if (wasPlaying) play();
+    }
+    serverId = st.server;
+    const b = st.build || {};
+    if (b.state === 'building') banner('building', '⚙︎ Membangun ulang…');
+    else if (b.state === 'error') banner('error', '✖ Build gagal — Studio masih memakai versi terakhir yang berhasil.<pre>' + esc(b.message || '') + '</pre>');
+    else banner(null);
+  } catch (e) {
+    banner('offline', '⟳ Menghubungkan ulang ke server…');
+  }
+  setTimeout(pollStatus, 700);
+}
+
+async function init() {
+  await loadComps(null);
   requestAnimationFrame(tick);
+  pollStatus();
 }
 
 $('play').onclick = () => S.playing ? pause() : play();

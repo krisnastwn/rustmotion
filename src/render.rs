@@ -116,8 +116,22 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
         Node::Empty => {}
         Node::Group { children, transform, opacity: o } => {
             let ts = ts.pre_concat(*transform);
+            let total = opacity * o;
+            // Opacity grup yang benar: elemen yang tumpang-tindih digabung dulu di layer,
+            // baru layer-nya dibuat transparan. Untuk satu elemen cukup kalikan alpha.
+            if total < 1.0 && leaf_count(children, 2) > 1 {
+                let b = children.iter().filter_map(|c| bounds(c, ts, ctx)).reduce(union);
+                if let Some(b) = b {
+                    with_layer(pm, b, 0.0, total, |layer, off| {
+                        for c in children {
+                            draw(c, layer, off.pre_concat(ts), 1.0, ctx);
+                        }
+                    });
+                }
+                return;
+            }
             for c in children {
-                draw(c, pm, ts, opacity * o, ctx);
+                draw(c, pm, ts, total, ctx);
             }
         }
         Node::Shape { shape, fill, stroke } => {
@@ -133,15 +147,7 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             }
         }
         Node::Text(t) => {
-            let shown: String;
-            let s = match t.max_chars {
-                Some(n) => {
-                    shown = t.text.chars().take(n).collect();
-                    shown.as_str()
-                }
-                None => t.text.as_str(),
-            };
-            if let Some(path) = t.font.text_path(s, t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing) {
+            if let Some(path) = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing) {
                 if let Some(p) = sk_paint(&t.paint, opacity) {
                     pm.fill_path(&path, &p, FillRule::Winding, ts, None);
                 }
@@ -170,36 +176,198 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             }
         }
         Node::Effect { child, effect } => {
-            let Some(mut layer) = Pixmap::new(pm.width(), pm.height()) else { return };
-            draw(child, &mut layer, ts, opacity, ctx);
+            let Some(b) = bounds(child, ts, ctx) else { return };
             // Skala efek mengikuti transform (agar blur ikut membesar saat di-scale).
             let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
             match *effect {
                 Effect::Blur(sigma) => {
-                    gaussian_blur(&mut layer, sigma * k);
+                    let sigma = sigma * k;
+                    let margin = (sigma * 3.0).ceil();
+                    with_layer(pm, outset(b, margin), margin, 1.0, |layer, off| {
+                        draw(child, layer, off.pre_concat(ts), opacity, ctx);
+                        gaussian_blur(layer, sigma);
+                    });
                 }
                 Effect::Shadow { color, blur, dx, dy } => {
-                    let mut sh = layer.clone();
-                    tint(&mut sh, color);
-                    gaussian_blur(&mut sh, blur * k);
+                    let sigma = blur * k;
+                    let margin = (sigma * 3.0).ceil();
                     let (ox, oy) = (ts.sx * dx + ts.kx * dy, ts.ky * dx + ts.sy * dy);
-                    pm.draw_pixmap(0, 0, sh.as_ref(), &PixmapPaint::default(), Transform::from_translate(ox, oy), None);
+                    // Layer mencakup konten + bayangan yang tergeser.
+                    let area = union(outset(b, margin), outset(translate_rect(b, ox, oy), margin));
+                    with_layer(pm, area, margin, 1.0, |layer, off| {
+                        draw(child, layer, off.pre_concat(ts), opacity, ctx);
+                        let mut sh = layer.clone();
+                        tint(&mut sh, color);
+                        gaussian_blur(&mut sh, sigma);
+                        // Bayangan di bawah konten: gambar konten di atas bayangan.
+                        let content = layer.clone();
+                        layer.fill(tiny_skia::Color::TRANSPARENT);
+                        layer.draw_pixmap(0, 0, sh.as_ref(), &PixmapPaint::default(), Transform::from_translate(ox, oy), None);
+                        layer.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                    });
                 }
             }
-            pm.draw_pixmap(0, 0, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
         }
         Node::Sequence { from, duration, component } => {
-            let rel = ctx.frame - from;
-            if rel < 0 || duration.is_some_and(|d| rel >= d) {
-                return;
-            }
-            let child = Ctx {
-                frame: rel,
-                duration: duration.unwrap_or(ctx.duration - from),
-                ..ctx.clone()
-            };
+            let Some(child) = sequence_ctx(ctx, *from, *duration) else { return };
             let n = component(&child);
             draw(&n, pm, ts, opacity, &child);
         }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Bounding box & layer
+// ----------------------------------------------------------------------------
+
+fn union(a: Rect, b: Rect) -> Rect {
+    Rect::from_ltrb(a.left().min(b.left()), a.top().min(b.top()), a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a)
+}
+
+fn outset(r: Rect, m: f32) -> Rect {
+    Rect::from_ltrb(r.left() - m, r.top() - m, r.right() + m, r.bottom() + m).unwrap_or(r)
+}
+
+fn translate_rect(r: Rect, dx: f32, dy: f32) -> Rect {
+    Rect::from_xywh(r.x() + dx, r.y() + dy, r.width(), r.height()).unwrap_or(r)
+}
+
+fn path_bounds(p: tiny_skia::Path, ts: Transform) -> Option<Rect> {
+    let b = p.transform(ts)?.bounds();
+    // Rect setipis 0 (mis. garis lurus) tetap diberi luas minimal.
+    Rect::from_ltrb(b.left(), b.top(), b.right().max(b.left() + 1.0), b.bottom().max(b.top() + 1.0))
+}
+
+fn rect_bounds(x: f32, y: f32, w: f32, h: f32, ts: Transform) -> Option<Rect> {
+    path_bounds(PathBuilder::from_rect(Rect::from_xywh(x, y, w, h)?), ts)
+}
+
+/// Kotak pembatas node dalam koordinat perangkat (piksel kanvas).
+pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
+    match node {
+        Node::Empty => None,
+        Node::Group { children, transform, opacity } => {
+            if *opacity <= 0.0 {
+                return None;
+            }
+            let ts = ts.pre_concat(*transform);
+            children.iter().filter_map(|c| bounds(c, ts, ctx)).reduce(union)
+        }
+        Node::Shape { shape, stroke, .. } => {
+            let b = path_bounds(shape_path(shape)?, ts)?;
+            let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
+            Some(outset(b, stroke.as_ref().map_or(0.0, |s| s.1 / 2.0 * k) + 1.0))
+        }
+        Node::Text(t) => {
+            let p = t.font.text_path(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing)?;
+            path_bounds(p, ts).map(|b| outset(b, 1.0))
+        }
+        Node::Image { x, y, w, h, .. } => rect_bounds(*x, *y, *w, *h, ts),
+        Node::Video(v) => rect_bounds(v.x, v.y, v.w, v.h, ts),
+        Node::Effect { child, effect } => {
+            let b = bounds(child, ts, ctx)?;
+            let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
+            Some(match *effect {
+                Effect::Blur(s) => outset(b, s * k * 3.0),
+                Effect::Shadow { blur, dx, dy, .. } => {
+                    let (ox, oy) = (ts.sx * dx + ts.kx * dy, ts.ky * dx + ts.sy * dy);
+                    union(b, outset(translate_rect(b, ox, oy), blur * k * 3.0))
+                }
+            })
+        }
+        Node::Sequence { from, duration, component } => {
+            let child = sequence_ctx(ctx, *from, *duration)?;
+            bounds(&component(&child), ts, &child)
+        }
+    }
+}
+
+/// Hitung elemen yang digambar (berhenti di `cap`).
+fn leaf_count(children: &[Node], cap: usize) -> usize {
+    let mut n = 0;
+    for c in children {
+        n += match c {
+            Node::Empty => 0,
+            Node::Group { children, .. } => leaf_count(children, cap),
+            Node::Shape { fill: Some(_), stroke: Some(_), .. } => 2,
+            Node::Effect { .. } | Node::Sequence { .. } => 2,
+            _ => 1,
+        };
+        if n >= cap {
+            return n;
+        }
+    }
+    n
+}
+
+/// Render ke layer seluas `area` (dipotong ke kanvas + `margin`), lalu komposit dengan `opacity`.
+/// Closure menerima layer dan transform offset (perangkat → layer).
+fn with_layer(pm: &mut Pixmap, area: Rect, margin: f32, opacity: f32, f: impl FnOnce(&mut Pixmap, Transform)) {
+    let l = area.left().floor().max(-margin);
+    let t = area.top().floor().max(-margin);
+    let r = area.right().ceil().min(pm.width() as f32 + margin);
+    let b = area.bottom().ceil().min(pm.height() as f32 + margin);
+    if r <= l || b <= t || r <= 0.0 || b <= 0.0 || l >= pm.width() as f32 || t >= pm.height() as f32 {
+        return;
+    }
+    let Some(mut layer) = Pixmap::new((r - l) as u32, (b - t) as u32) else { return };
+    f(&mut layer, Transform::from_translate(-l, -t));
+    let paint = PixmapPaint { opacity, ..Default::default() };
+    pm.draw_pixmap(l as i32, t as i32, layer.as_ref(), &paint, Transform::identity(), None);
+}
+
+fn visible_text(t: &crate::node::TextNode) -> String {
+    match t.max_chars {
+        Some(n) => t.text.chars().take(n).collect(),
+        None => t.text.clone(),
+    }
+}
+
+fn sequence_ctx(ctx: &Ctx, from: i64, duration: Option<i64>) -> Option<Ctx> {
+    let rel = ctx.frame - from;
+    if rel < 0 || duration.is_some_and(|d| rel >= d) {
+        return None;
+    }
+    Some(Ctx { frame: rel, duration: duration.unwrap_or(ctx.duration - from), ..ctx.clone() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::node::{group, rect};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn ctx() -> Ctx {
+        Ctx { frame: 0, fps: 30.0, width: 100, height: 100, duration: 10, props: Arc::new(HashMap::new()) }
+    }
+
+    fn px(pm: &Pixmap, x: u32, y: u32) -> [u8; 4] {
+        let c = pm.pixel(x, y).unwrap().demultiply();
+        [c.red(), c.green(), c.blue(), c.alpha()]
+    }
+
+    #[test]
+    fn group_opacity_does_not_double_overlaps() {
+        // Dua kotak merah bertumpuk dalam grup 50%: area tumpang-tindih harus sama dengan area tunggal.
+        let n = group([rect(10.0, 10.0, 50.0, 50.0).fill(Color::rgb(255, 0, 0)), rect(30.0, 30.0, 50.0, 50.0).fill(Color::rgb(255, 0, 0))]).opacity(0.5);
+        let mut pm = Pixmap::new(100, 100).unwrap();
+        draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
+        let single = px(&pm, 15, 15);
+        let overlap = px(&pm, 40, 40);
+        assert_eq!(single[3], overlap[3], "single={single:?} overlap={overlap:?}");
+        assert!((126..=129).contains(&single[3]));
+    }
+
+    #[test]
+    fn effect_layer_is_bounded_and_correct() {
+        let n = rect(40.0, 40.0, 20.0, 20.0).fill(Color::rgb(0, 0, 255)).shadow(Color::BLACK, 2.0, 10.0, 10.0);
+        let mut pm = Pixmap::new(100, 100).unwrap();
+        draw(&n, &mut pm, Transform::identity(), 1.0, &ctx());
+        assert_eq!(px(&pm, 50, 50), [0, 0, 255, 255], "konten di atas bayangan");
+        assert!(px(&pm, 65, 65)[3] > 100, "bayangan tergeser muncul");
+        assert_eq!(px(&pm, 5, 5)[3], 0, "di luar area tetap kosong");
+        let b = bounds(&n, Transform::identity(), &ctx()).unwrap();
+        assert!(b.left() >= 30.0 && b.right() <= 85.0, "{b:?}");
     }
 }

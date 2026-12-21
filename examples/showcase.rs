@@ -263,7 +263,14 @@ fn main() {
         )
         .add(
             Composition::new("Fitur", W as u32, H as u32, 30.0, 180, move |ctx| scene_features(ctx, &clip, &b5, &r5))
-                .audio(Audio::new(&music).volume(0.7).fade_in(0.5).fade_out(1.0))
+                // Kurva volume: musik "ducking" (mengecil) di detik 2–4,5, lalu naik lagi.
+                .audio(
+                    Audio::new(&music)
+                        .volume(0.7)
+                        .fade_in(0.5)
+                        .fade_out(1.0)
+                        .volume_fn(|f| interpolate_clamped(f as f32, &[60.0, 75.0, 120.0, 135.0], &[1.0, 0.15, 0.15, 1.0])),
+                )
                 .audio(Audio::new(&pop).from(10)),
         )
         .add(

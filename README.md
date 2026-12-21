@@ -75,8 +75,14 @@ fn main() {
 - tombol **Render** ke `out/<id>.mp4|webm|gif`
 - pintasan: Spasi, ←/→ (Shift = 10 frame), Home/End, L (loop), M (mute)
 
-Server HTTP-nya memakai `std::net` saja, tanpa dependensi tambahan. Setelah mengubah kode,
-jalankan ulang (atau pakai `cargo watch -x "run --example showcase -- studio"`).
+**Hot reload**: jalankan dari folder proyek; Studio memantau `src/`, `examples/`, `assets/`, dan
+`Cargo.toml`. Saat file disimpan, Studio menjalankan `cargo build` (perintahnya ditebak dari lokasi
+binary, mis. `cargo build --release --example showcase`), memulai ulang server, dan browser memuat
+ulang otomatis **tanpa kehilangan komposisi, frame, dan props** yang sedang dibuka. Jika build gagal,
+error compiler tampil di browser dan Studio tetap memakai versi terakhir yang berhasil.
+Opsi: `--no-watch` (matikan), `--build "cargo build --release --bin app"` (perintah kustom).
+
+Server HTTP-nya memakai `std::net` saja, tanpa dependensi tambahan.
 
 ## Audio
 ```rust
@@ -84,7 +90,12 @@ Composition::new(...)
     .audio(Audio::new("musik.mp3").volume(0.6).fade_in(1.0).fade_out(2.0).looped())
     .audio(Audio::new("whoosh.wav").from(45))               // mulai di frame 45
     .audio(Audio::new("narasi.wav").from(90).duration(120).trim_start(2.5))
+    // Kurva volume per frame (frame dihitung dari awal klip), mis. ducking saat narasi:
+    .audio(Audio::new("bgm.mp3").volume_fn(|f| interpolate_clamped(f as f32, &[80.0, 90.0, 210.0, 220.0], &[1.0, 0.2, 0.2, 1.0])))
 ```
+Kurva volume diinterpolasi linear 100×/detik (via `asendcmd` ffmpeg) agar tidak "berderak", dan
+preview di Studio memakai kurva yang sama. Klip yang lebih pendek dari durasinya ditampilkan sesuai
+panjang file aslinya (dibaca dengan ffprobe).
 Semua track dicampur ffmpeg (`amix`) dan dimuxing sebagai AAC (mp4) atau Opus (webm).
 Render parsial (`--frames A-B`) menggeser audio agar tetap sinkron. GIF tidak punya audio.
 
@@ -98,9 +109,13 @@ Frame di-decode streaming lewat ffmpeg dengan cache dan seek otomatis (akses aca
 Taruh di dalam `sequence(...)` untuk menunda mulainya. Untuk suara klip, tambahkan `Audio::new("klip.mp4")`.
 
 ## Efek
-`.blur(sigma)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` — subtree dirender ke layer terpisah,
-lalu diberi blur gaussian (3× box blur). Efek ikut ter-skala bersama transform. Bisa ditumpuk:
-`text(..).glow(orange, 10.0).blur(fokus)`.
+`.blur(sigma)`, `.shadow(color, blur, dx, dy)`, `.glow(color, blur)` — subtree dirender ke layer
+seukuran *bounding box*-nya saja (bukan seluruh kanvas), lalu diberi blur gaussian (3× box blur,
+diproses paralel; sigma besar dihitung pada resolusi diperkecil). Efek ikut ter-skala bersama
+transform dan bisa ditumpuk: `text(..).glow(orange, 10.0).blur(fokus)`.
+
+`.opacity()` pada grup berisi beberapa elemen memakai layer, sehingga bagian yang tumpang-tindih
+tidak "tembus" (sama seperti `opacity` CSS). Untuk satu elemen tetap memakai jalur cepat.
 
 ## Teks
 Shaping memakai **rustybuzz** (port HarfBuzz): kerning, ligatur, huruf Arab tersambung, dan
@@ -129,8 +144,7 @@ src/studio.rs   server preview + src/studio.html (UI)
 src/project.rs  Composition, render paralel → ffmpeg, CLI
 ```
 
-## Batasan saat ini
-- Studio tidak hot-reload kode Rust sendiri (pakai `cargo watch`).
-- Opacity grup dikalikan per elemen (bukan layer), jadi elemen yang tumpang-tindih di dalam grup semi-transparan bisa terlihat saling menembus.
-- Volume audio konstan + fade (belum ada kurva volume per frame).
-- Efek blur dihitung pada layer selebar kanvas, sehingga banyak efek per frame memperlambat render.
+## Catatan
+- Hot reload membangun ulang binary yang sedang berjalan; di Windows file .exe yang sedang dipakai
+  tidak bisa ditimpa, jadi gunakan `--build` dengan `--target-dir` lain bila perlu.
+- Blur penuh-kanvas dengan sigma besar tetap paling mahal; sebisa mungkin batasi ke elemen kecil.

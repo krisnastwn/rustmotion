@@ -1,7 +1,13 @@
 //! Track audio untuk komposisi (mirip `<Audio>` di Remotion), dicampur oleh ffmpeg.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Kurva volume: menerima frame relatif terhadap awal klip, mengembalikan pengali volume.
+pub type VolumeFn = Arc<dyn Fn(i64) -> f32 + Send + Sync>;
+
 /// Satu klip audio yang ditempatkan di timeline komposisi.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Audio {
     pub path: String,
     /// Frame komposisi saat audio mulai.
@@ -15,11 +21,72 @@ pub struct Audio {
     pub fade_in: f32,
     pub fade_out: f32,
     pub looped: bool,
+    /// Kurva volume per frame (dikalikan dengan `volume` dan fade).
+    pub volume_fn: Option<VolumeFn>,
+    /// Geseran frame untuk `volume_fn` (dipakai saat render parsial).
+    pub(crate) volume_offset: i64,
+}
+
+impl std::fmt::Debug for Audio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Audio")
+            .field("path", &self.path)
+            .field("from", &self.from)
+            .field("duration", &self.duration)
+            .field("trim_start", &self.trim_start)
+            .field("volume", &self.volume)
+            .field("fade_in", &self.fade_in)
+            .field("fade_out", &self.fade_out)
+            .field("looped", &self.looped)
+            .field("volume_fn", &self.volume_fn.is_some())
+            .finish()
+    }
 }
 
 impl Audio {
     pub fn new(path: impl Into<String>) -> Self {
-        Self { path: path.into(), from: 0, duration: None, trim_start: 0.0, volume: 1.0, fade_in: 0.0, fade_out: 0.0, looped: false }
+        Self {
+            path: path.into(),
+            from: 0,
+            duration: None,
+            trim_start: 0.0,
+            volume: 1.0,
+            fade_in: 0.0,
+            fade_out: 0.0,
+            looped: false,
+            volume_fn: None,
+            volume_offset: 0,
+        }
+    }
+
+    /// Volume yang berubah per frame (seperti `volume={(f) => ...}` di Remotion).
+    /// `frame` dihitung dari awal klip.
+    ///
+    /// ```
+    /// use rustmotion::prelude::*;
+    /// // Ducking: musik mengecil di frame 60–120 saat narasi.
+    /// let a = Audio::new("musik.mp3").volume_fn(|f| interpolate_clamped(f as f32, &[50.0, 60.0, 120.0, 130.0], &[1.0, 0.25, 0.25, 1.0]));
+    /// ```
+    pub fn volume_fn(mut self, f: impl Fn(i64) -> f32 + Send + Sync + 'static) -> Self {
+        self.volume_fn = Some(Arc::new(f));
+        self
+    }
+
+    /// Volume akhir di frame klip `local` (tanpa fade).
+    pub fn volume_at(&self, local: i64) -> f32 {
+        self.volume * self.volume_fn.as_ref().map_or(1.0, |f| f(local + self.volume_offset).max(0.0))
+    }
+
+    /// Akhir klip yang benar-benar terdengar: dipotong ke panjang file (kecuali `looped`).
+    pub fn audible_end(&self, comp_duration: i64, fps: f32) -> i64 {
+        let end = self.end(comp_duration);
+        if self.looped {
+            return end;
+        }
+        match probe_duration(&self.path) {
+            Some(d) => end.min(self.from + ((d - self.trim_start).max(0.0) * fps).ceil() as i64),
+            None => end,
+        }
     }
     pub fn from(mut self, frame: i64) -> Self {
         self.from = frame;
@@ -57,9 +124,49 @@ impl Audio {
     }
 }
 
+/// Durasi file audio/video (detik) via ffprobe; hasil di-cache.
+pub fn probe_duration(path: &str) -> Option<f32> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<f32>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(v) = cache.lock().ok()?.get(path) {
+        return *v;
+    }
+    let v = std::process::Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", path])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<f32>().ok());
+    cache.lock().ok()?.insert(path.to_string(), v);
+    v
+}
+
+/// Laju perintah volume (per detik) untuk kurva volume — cukup halus agar tidak "berderak".
+const VOLUME_RATE: f32 = 100.0;
+
+/// Tulis file perintah `asendcmd` untuk kurva volume; interpolasi linear antar frame.
+fn write_volume_cmds(a: &Audio, label: &str, frames: i64, fps: f32, path: &std::path::Path) -> std::io::Result<()> {
+    let mut out = String::new();
+    let steps = ((frames as f32 / fps) * VOLUME_RATE).ceil() as i64;
+    let mut last = f32::NAN;
+    for i in 0..=steps {
+        let t = i as f32 / VOLUME_RATE;
+        let fr = t * fps;
+        let f0 = fr.floor() as i64;
+        let k = fr - f0 as f32;
+        let v = a.volume_at(f0) * (1.0 - k) + a.volume_at(f0 + 1) * k;
+        if (v - last).abs() > 0.0005 || i == 0 {
+            out += &format!("{t:.4} {label} volume {v:.5};\n");
+            last = v;
+        }
+    }
+    std::fs::write(path, out)
+}
+
 /// Argumen input ffmpeg dan `-filter_complex` untuk mencampur semua track.
 /// Input video diasumsikan index 0; audio mulai index 1.
-pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64) -> (Vec<String>, Option<String>) {
+/// Mengembalikan juga file sementara yang harus dihapus setelah render.
+pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
+    let mut temps = Vec::new();
     let mut inputs = Vec::new();
     let mut filters = Vec::new();
     let mut labels = String::new();
@@ -74,12 +181,22 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64) -> (Ve
         }
         inputs.extend(["-i".into(), a.path.clone()]);
         let len = (end - a.from) as f32 / fps;
-        let mut f = format!(
-            "[{}:a]atrim=start={:.4}:duration={len:.4},asetpts=PTS-STARTPTS,volume={:.4}",
-            n + 1,
-            a.trim_start,
-            a.volume
-        );
+        let mut f = format!("[{}:a]atrim=start={:.4}:duration={len:.4},asetpts=PTS-STARTPTS", n + 1, a.trim_start);
+        if a.volume_fn.is_some() {
+            // Path relatif (tanpa ':' ala Windows) agar aman di dalam filtergraph.
+            let dir = std::path::Path::new(".rustmotion-tmp");
+            let _ = std::fs::create_dir_all(dir);
+            let file = dir.join(format!("vol-{}-{n}.cmd", std::process::id()));
+            let label = format!("volume@v{n}");
+            if write_volume_cmds(a, &label, end - a.from, fps, &file).is_ok() {
+                f += &format!(",asendcmd=f={},{label}=volume={:.5}:eval=frame", file.to_string_lossy().replace('\\', "/"), a.volume_at(0));
+                temps.push(file);
+            } else {
+                f += &format!(",volume={:.4}", a.volume);
+            }
+        } else {
+            f += &format!(",volume={:.4}", a.volume);
+        }
         if a.fade_in > 0.0 {
             f += &format!(",afade=t=in:st=0:d={:.4}", a.fade_in);
         }
@@ -93,8 +210,8 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64) -> (Ve
         n += 1;
     }
     if n == 0 {
-        return (inputs, None);
+        return (inputs, None, temps);
     }
     filters.push(format!("{labels}amix=inputs={n}:normalize=0:dropout_transition=0[aout]"));
-    (inputs, Some(filters.join(";")))
+    (inputs, Some(filters.join(";")), temps)
 }
