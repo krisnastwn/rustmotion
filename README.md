@@ -132,16 +132,17 @@ fn main() {
 ## Render options
 
 ```sh
-cargo run --release -- render Intro out/intro.mp4 --crf 20          # quality (lower = better)
-cargo run --release -- render Intro out/intro.mp4 --bitrate 8M      # fixed bitrate instead of CRF
-cargo run --release -- render Intro out/intro-4k.mp4 --scale 3      # 3× the resolution (vectors stay sharp)
+cargo run --release -- render Intro out/intro.mp4 --crf 20 --preset fast   # quality + x264/x265 speed preset
+cargo run --release -- render Intro out/intro.mp4 --bitrate 8M             # fixed bitrate instead of CRF
+cargo run --release -- render Intro out/intro.mp4 --loudnorm -14           # EBU R128 loudness normalization (LUFS)
+cargo run --release -- render Intro out/intro-4k.mp4 --scale 3             # 3× the resolution (vectors stay sharp)
 cargo run --release -- render Intro out/draft.mp4 --scale 0.5 --every-nth-frame 2   # fast draft
-cargo run --release -- render Intro out/silent.mp4 --muted          # no audio
-cargo run --release -- render Intro out/fast.mp4 --hw               # hardware encoder (NVENC / QuickSync / VideoToolbox) if one works, else software
-cargo run --release -- render Intro out/x.mp4 --encoder h264_nvenc  # choose any ffmpeg encoder
+cargo run --release -- render Intro out/silent.mp4 --muted                 # no audio
+cargo run --release -- render Intro out/fast.mp4 --hw                      # hardware encoder (NVENC / QuickSync / VideoToolbox) if one works, else software
+cargo run --release -- render Intro out/x.mp4 --encoder h264_nvenc         # choose any ffmpeg encoder
 ```
 
-In code: `RenderOptions { crf: Some(20), scale: 2.0, muted: true, hardware: true, ..RenderOptions::new("out.mp4") }`.
+In code: `RenderOptions { crf: Some(20), preset: Some("fast".into()), loudnorm: Some(-14.0), scale: 2.0, hardware: true, ..RenderOptions::new("out.mp4") }`.
 
 ### Distributed rendering
 
@@ -425,7 +426,9 @@ src/three.rs    meshes, OBJ, camera, lighting (software 3D)
 src/google_fonts.rs  Google Fonts download + cache
 src/player.rs   WebAssembly player export (+ player/rustmotion-player.js)
 src/studio.rs   preview server + src/studio.html (UI)
-src/project.rs  Composition, typed props, calculate_metadata, parallel render → ffmpeg, CLI
+src/project.rs  Composition, typed props, calculate_metadata, buffer-pooled render → ffmpeg, CLI
+src/spec.rs     declarative JSON video spec loader (scenes, Ken Burns, captions, audio)
+src/bin/rustmotion.rs  standalone CLI for zero-compile JSON spec rendering (`render-spec`, `sheet-spec`, …)
 ```
 
 ## Notes
