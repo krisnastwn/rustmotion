@@ -4,6 +4,13 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/) (while below 1.0, minor versions may contain breaking changes).
 
+## [0.3.1] - 2026-12-22
+
+### Fixed
+- CI is green on Linux, macOS, Windows and WebAssembly again.
+- Clippy errors in the 0.3.0 code (`div_ceil`, struct initialiser in `spec.rs`, range loops) and the new `chunks_exact_to_as_chunks` lint of recent stable toolchains.
+- Font tests no longer fail on Windows: they now require DejaVu Sans / a bitmap emoji font specifically and are skipped otherwise.
+
 ## [0.3.0] - 2026-12-22
 
 ### Performance

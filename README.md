@@ -14,7 +14,7 @@ Every frame is a pure function `Fn(&Ctx) -> Node`: read the frame number, return
 
 ```toml
 [dependencies]
-rustmotion = { git = "https://github.com/krisnastwn/rustmotion", tag = "v0.3.0" }
+rustmotion = { git = "https://github.com/krisnastwn/rustmotion", tag = "v0.3.1" }
 ```
 
 Or start from the ready-made project in [`template/`](template) (copy the folder, then `cargo run --release -- studio`).
