@@ -50,6 +50,23 @@ Or start from the ready-made project in [`template/`](template) (copy the folder
 | `visualizeAudio()`, waveform           | `AudioData::load(path)?.spectrum(frame, fps, SpectrumOptions::bars(32))`, `.waveform(..)`, `.volume(..)` |
 | `fitText()`, `measureText()`, word wrap| `.fit(width)`, `.fit_max(width, max)`, `.wrap(width)`, `font.measure_text(..)` |
 
+## Benchmarks (`rustmotion` vs Remotion)
+
+Measured at **1920×1080 @ 30fps** (software H.264 `libx264`, same machine, matching scenes):
+
+| Scene (1080p) | Metric | `rustmotion` | Remotion | Speedup |
+| :--- | :--- | :--- | :--- | :--- |
+| **`HeavyVectors`** (300f)<br>60 particles, 3 orbital rings (120 ticks), 24 bars, 60-pt wave path, 6 cards | Render + encode<br>Total wall-clock | **12.9s**<br>**12.97s** (23.1 fps) | 28.57s<br>38.61s (7.8 fps) | **2.21× faster**<br>**2.98× faster** |
+| **`HeavyBlurShadow`** (150f)<br>4 large `blur(30)` orbs + 6 cards with `blur(18)` drop shadows | Render + encode<br>Total wall-clock | **3.6s**<br>**3.68s** (40.8 fps) | 12.53s<br>22.78s (6.6 fps) | **3.48× faster**<br>**6.19× faster** |
+| **`HeavyMediaImage`** (150f)<br>1080p PNG Ken Burns zoom/pan + radial vignette + lower-third + outlined captions | Render + encode<br>Total wall-clock | **3.3s**<br>**3.92s** (38.3 fps) | 6.79s<br>11.71s (12.8 fps) | **2.06× faster**<br>**2.99× faster** |
+
+**Why `rustmotion` is faster & leaner:**
+- **Zero browser overhead**: No Webpack bundling, no headless Chromium launch, no DOM/IPC serialization — startup takes **~60 ms**.
+- **Optimized native pipeline**: Parallel frame rendering (`rayon` + `tiny-skia`) overlapped with streaming `ffmpeg` encoding, integer bilinear image scaling, LUT radial gradients, and 1-channel alpha drop shadows (verified **SSIM > 0.995** against full-precision reference).
+- **Predictable memory & hardware encoding**: Small memory footprint for long-form 15+ minute videos, plus `--hw` support (VideoToolbox / NVENC / QSV) for even faster exports.
+
+*(Single-machine macOS benchmark; real-world numbers vary by hardware, codec, and scene complexity.)*
+
 ## Requirements
 - Rust 1.75+
 - `ffmpeg` on your `PATH` (for rendering video; `still` doesn't need ffmpeg)
