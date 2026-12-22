@@ -4,6 +4,26 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/) (while below 1.0, minor versions may contain breaking changes).
 
+## [0.3.0] - 2026-12-22
+
+### Performance
+- **Fast integer bilinear scaling**: Axis-aligned `Node::Image` and `Node::Video` scaling/panning (e.g. Ken Burns 1080p) uses a fixed-point bilinear blitter with opaque fast-path — **2.06× faster render / 2.99× faster wall-clock than Remotion**.
+- **Fast radial gradient LUT**: Axis-aligned `Paint::Radial` fills (e.g. vignettes) use a 1024-entry premultiplied RGBA LUT with a dedicated black-vignette fast-path.
+- **Fast Gaussian blur & 1-channel alpha drop shadows**: `Effect::Shadow` blurs only 1 alpha channel and composites directly onto the canvas without intermediate RGBA layer clones; `Effect::Blur` uses fast box/area downscaling and direct upscaled compositing; nested Rayon contention inside `pipe_frames` is eliminated (**3.48× faster render / 6.19× faster wall-clock than Remotion**).
+- **Overlapped buffer-pooled `ffmpeg` pipeline**: `pipe_frames` overlaps parallel rendering with a dedicated `ffmpeg` writer thread and recycles `Pixmap` batches through a bounded ring pool.
+- **Font & `TextLayout` caching + lazy emoji loading**: Path-cached `Font::load`, lazy loading of system colour emoji fonts (cutting macOS startup overhead from ~8.5s to ~60ms), and origin-relative `TextLayout` caching across frames.
+- **Static subtree cache**: `.cached("key")` rasterizes static overlays once and blits on subsequent frames.
+
+### Added
+- **AI-Agent CLI**: `--json` machine-readable output, `--props-file <file.json>`, `inspect`, `validate`, and labeled `sheet` contact-sheet generator (`Composition::render_contact_sheet` / `render_contact_sheet_with`).
+- **Declarative JSON scene runner**: Standalone `rustmotion` binary (`render-spec`, `sheet-spec`, `still-spec`, `inspect-spec`, `validate-spec`) and `rustmotion::spec` module for zero-compile video iteration.
+- **Explainer, Shorts & Layout helpers**: `ken_burns`, `vignette`, `image_cover`, `image_contain`, `vstack`, `hstack`, `center_in`, `safe_zone_overlay` (`--safe-zones`), and canvas presets (`Composition::hd_1080p`, `shorts_1080x1920`, `uhd_4k`, `square_1080`).
+- **Encoding & audio options**: `--preset <veryfast|fast|medium|slow>` for H.264/H.265 and `--loudnorm <LUFS>` (EBU R128 loudness normalization, e.g. `-14`).
+- **AI Agent docs**: Added `AGENTS.md`, `llms.txt`, and 1080p benchmark comparison in `README.md`.
+
+### Fixed
+- `font::tests::kerning_reduces_width` now selects a font with kerning tables on macOS.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

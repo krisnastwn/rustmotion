@@ -4,13 +4,13 @@ Make videos **programmatically with Rust**, inspired by [Remotion](https://remot
 Every frame is a pure function `Fn(&Ctx) -> Node`: read the frame number, return a scene.
 Frames are rendered in parallel (rayon + tiny-skia) and then encoded by **ffmpeg**.
 
-> **Status:** early (v0.2), not published on crates.io yet. The API may change.
+> **Status:** early (v0.3), not published on crates.io yet. The API may change.
 > rustmotion is an independent project and is not affiliated with or endorsed by Remotion;
 > the table below only maps Remotion concepts to their rustmotion equivalents.
 
 ```toml
 [dependencies]
-rustmotion = { git = "https://github.com/krisnastwn/rustmotion", tag = "v0.2.0" }
+rustmotion = { git = "https://github.com/krisnastwn/rustmotion", tag = "v0.3.0" }
 ```
 
 Or start from the ready-made project in [`template/`](template) (copy the folder, then `cargo run --release -- studio`).
