@@ -5,7 +5,10 @@ use tiny_skia::{
     Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
 
-use crate::effects::{apply_color_matrix, gaussian_blur, tint, warp_quad, Effect, Rotate3d};
+use crate::effects::{
+    apply_color_matrix, blit_alpha_tinted_scaled, blit_bilinear_scaled, blur_exact, div255,
+    gaussian_blur_alpha_small, gaussian_blur_to_small, warp_quad, Effect, Rotate3d,
+};
 use crate::node::{Color, Node, Paint, Shape};
 use crate::Ctx;
 
@@ -135,6 +138,14 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             }
         }
         Node::Shape { shape, fill, stroke } => {
+            // Fast path: axis-aligned unrounded rectangle filled with a radial gradient (e.g. vignette).
+            if stroke.is_none() {
+                if let (Shape::Rect { x, y, w, h, radius }, Some(Paint::Radial { center, radius: grad_r, stops })) = (shape, fill) {
+                    if *radius <= 0.0 && fill_radial_rect(pm, *x, *y, *w, *h, *center, *grad_r, stops, ts, opacity) {
+                        return;
+                    }
+                }
+            }
             let Some(path) = shape_path(shape) else { return };
             if let Some(p) = fill.as_ref().and_then(|f| sk_paint(f, opacity)) {
                 pm.fill_path(&path, &p, FillRule::Winding, ts, None);
@@ -178,8 +189,11 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
         Node::Image { pixmap, x, y, w, h } => {
             let sx = w / pixmap.width() as f32;
             let sy = h / pixmap.height() as f32;
-            let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-            pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, ts.pre_translate(*x, *y).pre_scale(sx, sy), None);
+            let combined = ts.pre_translate(*x, *y).pre_scale(sx, sy);
+            if !blit_bilinear_scaled(pm, pixmap, combined, opacity) {
+                let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, combined, None);
+            }
         }
         Node::Svg { svg, x, y, w, h } => {
             let (sw, sh) = svg.size();
@@ -202,8 +216,11 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             if let Some(pixmap) = v.video.frame(idx, fps) {
                 let sx = v.w / pixmap.width() as f32;
                 let sy = v.h / pixmap.height() as f32;
-                let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-                pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, ts.pre_translate(v.x, v.y).pre_scale(sx, sy), None);
+                let combined = ts.pre_translate(v.x, v.y).pre_scale(sx, sy);
+                if !blit_bilinear_scaled(pm, &pixmap, combined, opacity) {
+                    let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+                    pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, combined, None);
+                }
             }
         }
         Node::Effect { child, effect } => {
@@ -214,28 +231,65 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
                 Effect::Blur(sigma) => {
                     let sigma = sigma * k;
                     let margin = (sigma * 3.0).ceil();
-                    with_layer(pm, outset(b, margin), margin, 1.0, |layer, off| {
-                        draw(child, layer, off.pre_concat(ts), opacity, ctx);
-                        gaussian_blur(layer, sigma);
-                    });
+                    let area = outset(b, margin);
+                    let l = area.left().floor().max(-margin);
+                    let t = area.top().floor().max(-margin);
+                    let r = area.right().ceil().min(pm.width() as f32 + margin);
+                    let bt = area.bottom().ceil().min(pm.height() as f32 + margin);
+                    if r <= l || bt <= t || r <= 0.0 || bt <= 0.0 || l >= pm.width() as f32 || t >= pm.height() as f32 {
+                        return;
+                    }
+                    let Some(mut layer) = Pixmap::new((r - l) as u32, (bt - t) as u32) else { return };
+                    draw(child, &mut layer, Transform::from_translate(-l, -t).pre_concat(ts), opacity, ctx);
+                    if let Some((small, sx, sy)) = gaussian_blur_to_small(&layer, sigma) {
+                        // Composite the downscaled blurred buffer directly onto `pm` in one pass.
+                        blit_bilinear_scaled(pm, &small, Transform::from_row(sx, 0.0, 0.0, sy, l, t), 1.0);
+                    } else {
+                        blur_exact(&mut layer, sigma);
+                        pm.draw_pixmap(l as i32, t as i32, layer.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                    }
                 }
                 Effect::Shadow { color, blur, dx, dy } => {
                     let sigma = blur * k;
                     let margin = (sigma * 3.0).ceil();
                     let (ox, oy) = (ts.sx * dx + ts.kx * dy, ts.ky * dx + ts.sy * dy);
-                    // The layer covers the content + the offset shadow.
-                    let area = union(outset(b, margin), outset(translate_rect(b, ox, oy), margin));
-                    with_layer(pm, area, margin, 1.0, |layer, off| {
-                        draw(child, layer, off.pre_concat(ts), opacity, ctx);
-                        let mut sh = layer.clone();
-                        tint(&mut sh, color);
-                        gaussian_blur(&mut sh, sigma);
-                        // Shadow under the content: draw the content on top of the shadow.
-                        let content = layer.clone();
-                        layer.fill(tiny_skia::Color::TRANSPARENT);
-                        layer.draw_pixmap(0, 0, sh.as_ref(), &PixmapPaint::default(), Transform::from_translate(ox, oy), None);
-                        layer.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-                    });
+                    // Tight content bounds (clipped to canvas expanded by blur + shadow offset).
+                    let min_l = -margin - ox.max(0.0);
+                    let min_t = -margin - oy.max(0.0);
+                    let max_r = pm.width() as f32 + margin + (-ox).max(0.0);
+                    let max_b = pm.height() as f32 + margin + (-oy).max(0.0);
+                    let cl = b.left().floor().max(min_l);
+                    let ct = b.top().floor().max(min_t);
+                    let cr = b.right().ceil().min(max_r);
+                    let cb = b.bottom().ceil().min(max_b);
+                    if cr <= cl || cb <= ct {
+                        return;
+                    }
+                    let (cw, ch) = ((cr - cl) as usize, (cb - ct) as usize);
+                    let Some(mut content) = Pixmap::new(cw as u32, ch as u32) else { return };
+                    draw(child, &mut content, Transform::from_translate(-cl, -ct).pre_concat(ts), opacity, ctx);
+                    // Extract 1-channel alpha with zero-padded margin for blur spread.
+                    let m = margin as usize;
+                    let (aw, ah) = (cw + 2 * m, ch + 2 * m);
+                    let mut alpha = vec![0u8; aw * ah];
+                    let cdata = content.data();
+                    for y in 0..ch {
+                        let srow = &cdata[y * cw * 4..(y + 1) * cw * 4];
+                        let drow = &mut alpha[(y + m) * aw + m..(y + m) * aw + m + cw];
+                        for (dst_a, px) in drow.iter_mut().zip(srow.chunks_exact(4)) {
+                            *dst_a = px[3];
+                        }
+                    }
+                    let (sh_alpha, sw, sh, sx, sy) = gaussian_blur_alpha_small(&alpha, aw, ah, sigma);
+                    blit_alpha_tinted_scaled(
+                        pm,
+                        &sh_alpha,
+                        sw,
+                        sh,
+                        Transform::from_row(sx, 0.0, 0.0, sy, cl - m as f32 + ox, ct - m as f32 + oy),
+                        color,
+                    );
+                    pm.draw_pixmap(cl as i32, ct as i32, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
                 }
                 Effect::ColorMatrix(m) => {
                     with_layer(pm, b, 0.0, 1.0, |layer, off| {
@@ -314,6 +368,118 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
         }
     }
+}
+
+/// Fast LUT-based radial gradient fill for axis-aligned unrounded rectangles (e.g. vignettes).
+/// Returns `false` if `ts` has rotation/skew or invalid parameters (caller falls back to tiny-skia).
+fn fill_radial_rect(
+    pm: &mut Pixmap,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    center: (f32, f32),
+    radius: f32,
+    stops: &[(f32, Color)],
+    ts: Transform,
+    opacity: f32,
+) -> bool {
+    if ts.kx != 0.0 || ts.ky != 0.0 || ts.sx <= 0.0 || ts.sy <= 0.0 || radius <= 0.0 || stops.is_empty() {
+        return false;
+    }
+    let (dw, dh) = (pm.width() as i32, pm.height() as i32);
+    let x0 = ((rx * ts.sx + ts.tx).floor() as i32).max(0);
+    let y0 = ((ry * ts.sy + ts.ty).floor() as i32).max(0);
+    let x1 = (((rx + rw) * ts.sx + ts.tx).ceil() as i32).min(dw);
+    let y1 = (((ry + rh) * ts.sy + ts.ty).ceil() as i32).min(dh);
+    if x0 >= x1 || y0 >= y1 || opacity <= 0.0 {
+        return true;
+    }
+
+    // Build 1024-entry premultiplied RGBA LUT for t in [0.0, 1.0].
+    const N: usize = 1024;
+    let mut lut = [[0u8; 4]; N];
+    let mut all_black = true;
+    for (i, entry) in lut.iter_mut().enumerate() {
+        let t = i as f32 / (N - 1) as f32;
+        let c = if t <= stops[0].0 || stops.len() == 1 {
+            stops[0].1
+        } else if t >= stops[stops.len() - 1].0 {
+            stops[stops.len() - 1].1
+        } else {
+            let mut col = stops[stops.len() - 1].1;
+            for w in stops.windows(2) {
+                if t <= w[1].0 {
+                    let span = (w[1].0 - w[0].0).max(1e-6);
+                    col = w[0].1.mix(w[1].1, (t - w[0].0) / span);
+                    break;
+                }
+            }
+            col
+        };
+        let a = (c.a as f32 * opacity).round().clamp(0.0, 255.0) as u32;
+        let r = div255(c.r as u32 * a) as u8;
+        let g = div255(c.g as u32 * a) as u8;
+        let b = div255(c.b as u32 * a) as u8;
+        if r != 0 || g != 0 || b != 0 {
+            all_black = false;
+        }
+        *entry = [r, g, b, a as u8];
+    }
+
+    let inv_sx = 1.0 / ts.sx;
+    let inv_sy = 1.0 / ts.sy;
+    let inv_r_n = (N - 1) as f32 / radius;
+    let (cx, cy) = center;
+    let dstride = (dw as usize) * 4;
+    let ddata = pm.data_mut();
+
+    // Precompute dx^2 for each x in x0..x1.
+    let dx_sq: Vec<f32> = (x0..x1)
+        .map(|dx| {
+            let lx = (dx as f32 + 0.5 - ts.tx) * inv_sx - cx;
+            lx * lx
+        })
+        .collect();
+
+    for dy in y0..y1 {
+        let ly = (dy as f32 + 0.5 - ts.ty) * inv_sy - cy;
+        let ly_sq = ly * ly;
+        let drow = &mut ddata[(dy as usize) * dstride + (x0 as usize) * 4..(dy as usize) * dstride + (x1 as usize) * 4];
+        if all_black {
+            for (dpx, &lx_sq) in drow.chunks_exact_mut(4).zip(&dx_sq) {
+                let idx = (((lx_sq + ly_sq).sqrt() * inv_r_n) as usize).min(N - 1);
+                let a = lut[idx][3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let inv_a = 255 - a;
+                dpx[0] = div255(dpx[0] as u32 * inv_a) as u8;
+                dpx[1] = div255(dpx[1] as u32 * inv_a) as u8;
+                dpx[2] = div255(dpx[2] as u32 * inv_a) as u8;
+                dpx[3] = (a + div255(dpx[3] as u32 * inv_a)).min(255) as u8;
+            }
+        } else {
+            for (dpx, &lx_sq) in drow.chunks_exact_mut(4).zip(&dx_sq) {
+                let idx = (((lx_sq + ly_sq).sqrt() * inv_r_n) as usize).min(N - 1);
+                let s = lut[idx];
+                let a = s[3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                if a >= 255 {
+                    dpx.copy_from_slice(&s);
+                } else {
+                    let inv_a = 255 - a;
+                    dpx[0] = (s[0] as u32 + div255(dpx[0] as u32 * inv_a)).min(255) as u8;
+                    dpx[1] = (s[1] as u32 + div255(dpx[1] as u32 * inv_a)).min(255) as u8;
+                    dpx[2] = (s[2] as u32 + div255(dpx[2] as u32 * inv_a)).min(255) as u8;
+                    dpx[3] = (a + div255(dpx[3] as u32 * inv_a)).min(255) as u8;
+                }
+            }
+        }
+    }
+    true
 }
 
 // ----------------------------------------------------------------------------

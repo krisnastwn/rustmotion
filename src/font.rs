@@ -162,6 +162,9 @@ pub struct Font {
     faces: Arc<Vec<Arc<Vec<u8>>>>,
     /// Variable-font axis settings, e.g. `wght` = 650.
     variations: Arc<Vec<rustybuzz::Variation>>,
+    /// Load the system colour emoji font lazily on first emoji encounter (avoids
+    /// reading 180+ MB emoji font collections at startup for text-only videos).
+    lazy_emoji: bool,
 }
 
 /// One axis of a variable font.
@@ -227,16 +230,36 @@ const WIDE_BOLD: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
 ];
 
+fn font_file_cache() -> &'static Mutex<HashMap<std::path::PathBuf, Arc<Vec<u8>>>> {
+    static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn cached_system_emoji() -> Option<Arc<Vec<u8>>> {
+    static EMOJI_DATA: OnceLock<Option<Arc<Vec<u8>>>> = OnceLock::new();
+    EMOJI_DATA
+        .get_or_init(|| Font::emoji().ok().and_then(|f| f.faces.first().cloned()))
+        .clone()
+}
+
 impl Font {
     pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
         rustybuzz::Face::from_slice(&data, 0).ok_or("invalid font")?;
-        Ok(Self { faces: Arc::new(vec![Arc::new(data)]), variations: Arc::new(Vec::new()) })
+        Ok(Self { faces: Arc::new(vec![Arc::new(data)]), variations: Arc::new(Vec::new()), lazy_emoji: false })
     }
 
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, String> {
         let p = path.as_ref();
+        if let Some(cached) = font_file_cache().lock().ok().and_then(|c| c.get(p).cloned()) {
+            return Ok(Self { faces: Arc::new(vec![cached]), variations: Arc::new(Vec::new()), lazy_emoji: false });
+        }
         let data = std::fs::read(p).map_err(|e| format!("failed to read {}: {e}", p.display()))?;
-        Self::from_bytes(data).map_err(|e| format!("{}: {e}", p.display()))
+        rustybuzz::Face::from_slice(&data, 0).ok_or_else(|| format!("{}: invalid font", p.display()))?;
+        let arc = Arc::new(data);
+        if let Ok(mut c) = font_file_cache().lock() {
+            c.insert(p.to_path_buf(), arc.clone());
+        }
+        Ok(Self { faces: Arc::new(vec![arc]), variations: Arc::new(Vec::new()), lazy_emoji: false })
     }
 
     /// Register font data to use when no system font is found — e.g. in the browser
@@ -254,7 +277,7 @@ impl Font {
         if faces.is_empty() {
             return Err("no system font found and none registered (Font::register)".into());
         }
-        Ok(Self { faces: Arc::new(faces), variations: Arc::new(Vec::new()) })
+        Ok(Self { faces: Arc::new(faces), variations: Arc::new(Vec::new()), lazy_emoji: false })
     }
 
     /// Try several paths in order; use the first that succeeds.
@@ -273,7 +296,7 @@ impl Font {
                 v.push(f.clone());
             }
         }
-        Font { faces: Arc::new(v), variations: self.variations.clone() }
+        Font { faces: Arc::new(v), variations: self.variations.clone(), lazy_emoji: self.lazy_emoji || other.lazy_emoji }
     }
 
     /// Set a variable-font axis (e.g. `"wght"`, `"wdth"`, `"slnt"`), like CSS `font-variation-settings`.
@@ -288,7 +311,7 @@ impl Font {
         let tag = rustybuzz::ttf_parser::Tag::from_bytes_lossy(axis.as_bytes());
         let mut v: Vec<rustybuzz::Variation> = self.variations.iter().filter(|x| x.tag != tag).copied().collect();
         v.push(rustybuzz::Variation { tag, value });
-        Font { faces: self.faces.clone(), variations: Arc::new(v) }
+        Font { faces: self.faces.clone(), variations: Arc::new(v), lazy_emoji: self.lazy_emoji }
     }
 
     /// Shortcut for `variation("wght", w)` — CSS `font-weight` on a variable font.
@@ -322,14 +345,12 @@ impl Font {
             Self::find(REGULAR).or_else(|_| Self::registered())?
         };
         let wide = if bold { Self::find(WIDE_BOLD).or_else(|_| Self::find(WIDE)) } else { Self::find(WIDE) };
-        let base = match wide {
+        let mut base = match wide {
             Ok(w) => base.fallback(&w),
             Err(_) => base,
         };
-        Ok(match Self::emoji() {
-            Ok(e) => base.fallback(&e),
-            Err(_) => base,
-        })
+        base.lazy_emoji = true;
+        Ok(base)
     }
 
     /// The system's colour emoji font (Noto Color Emoji, Apple Color Emoji, Segoe UI Emoji).
@@ -337,12 +358,30 @@ impl Font {
         Self::find(EMOJI)
     }
 
-    fn face(&self, i: usize) -> rustybuzz::Face<'_> {
-        let mut f = rustybuzz::Face::from_slice(&self.faces[i], 0).expect("font was validated at load time");
+    /// Resolve the active face list, attaching the system colour emoji font lazily
+    /// only when `text` actually contains an emoji or variation selector.
+    fn resolve_faces(&self, text: &str) -> Vec<Arc<Vec<u8>>> {
+        let mut list = (*self.faces).clone();
+        if self.lazy_emoji && text.chars().any(|c| is_emoji(c) || matches!(c, '\u{FE0F}' | '\u{20E3}')) {
+            if let Some(em) = cached_system_emoji() {
+                if !list.iter().any(|x| Arc::ptr_eq(x, &em)) {
+                    list.push(em);
+                }
+            }
+        }
+        list
+    }
+
+    fn face_from<'a>(&self, data: &'a [u8]) -> rustybuzz::Face<'a> {
+        let mut f = rustybuzz::Face::from_slice(data, 0).expect("font was validated at load time");
         if !self.variations.is_empty() {
             f.set_variations(&self.variations);
         }
         f
+    }
+
+    fn face(&self, i: usize) -> rustybuzz::Face<'_> {
+        self.face_from(&self.faces[i])
     }
 
     /// Shape one line: returns glyphs in visual order (left→right) + the total width.
@@ -351,7 +390,8 @@ impl Font {
         if line.is_empty() {
             return (out, 0.0);
         }
-        let faces: Vec<rustybuzz::Face> = (0..self.faces.len()).map(|i| self.face(i)).collect();
+        let face_data = self.resolve_faces(line);
+        let faces: Vec<rustybuzz::Face> = face_data.iter().map(|d| self.face_from(d)).collect();
         let bidi = BidiInfo::new(line, None);
         let mut pen = 0.0f32;
         for para in &bidi.paragraphs {
@@ -502,9 +542,10 @@ impl Font {
         letter_spacing: f32,
         max_width: Option<f32>,
     ) -> TextLayout {
-        let primary = self.face(0);
+        let face_data = self.resolve_faces(text);
+        let primary = self.face_from(&face_data[0]);
         let ascender = primary.ascender() as f32 * size / primary.units_per_em() as f32;
-        let faces: Vec<rustybuzz::Face> = (0..self.faces.len()).map(|i| self.face(i)).collect();
+        let faces: Vec<rustybuzz::Face> = face_data.iter().map(|d| self.face_from(d)).collect();
         let mut pb = PathBuilder::new();
         let mut out = TextLayout::default();
         for (i, line) in self.lines(text, size, letter_spacing, max_width).iter().enumerate() {
@@ -522,7 +563,7 @@ impl Font {
                 let (gx, gy) = (start + g.x, baseline + g.y);
                 let gid = GlyphId(g.glyph);
                 // 1) Colour bitmap.
-                let key = Arc::as_ptr(&self.faces[g.face]) as usize;
+                let key = Arc::as_ptr(&face_data[g.face]) as usize;
                 if let Some((pm, ix, iy, iw, ih, ppem)) = raster_glyph(face, key, gid, size.round().clamp(1.0, 512.0) as u16) {
                     let k = size / ppem as f32;
                     // Width/height come from the original bitmap; y offset = bottom edge relative to the baseline.
@@ -563,9 +604,10 @@ impl Font {
         letter_spacing: f32,
         max_width: Option<f32>,
     ) -> Option<Path> {
-        let primary = self.face(0);
+        let face_data = self.resolve_faces(text);
+        let primary = self.face_from(&face_data[0]);
         let ascender = primary.ascender() as f32 * size / primary.units_per_em() as f32;
-        let faces: Vec<rustybuzz::Face> = (0..self.faces.len()).map(|i| self.face(i)).collect();
+        let faces: Vec<rustybuzz::Face> = face_data.iter().map(|d| self.face_from(d)).collect();
         let mut pb = PathBuilder::new();
         for (i, line) in self.lines(text, size, letter_spacing, max_width).iter().enumerate() {
             let (glyphs, width) = self.shape_line(line, size, letter_spacing);

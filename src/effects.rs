@@ -121,47 +121,165 @@ impl ColorMatrix {
     }
 }
 
-/// Apply a colour matrix to a premultiplied pixmap (parallel).
+/// Whether we should spawn inner Rayon parallel loops.
+/// When rendering video frames in parallel (`pipe_frames`), each worker thread is already
+/// busy with its own frame, so nested `par_chunks` only adds work-stealing & cache overhead.
+#[inline]
+fn allow_inner_parallel() -> bool {
+    rayon::current_thread_index().is_none()
+}
+
+/// Fast exact `(a * b + 127) / 255` for `a, b in 0..=255`.
+#[inline(always)]
+pub(crate) fn div255(v: u32) -> u32 {
+    ((v + 128) * 257) >> 16
+}
+
+/// Apply a colour matrix to a premultiplied pixmap.
 pub fn apply_color_matrix(pm: &mut Pixmap, m: &ColorMatrix) {
-    pm.data_mut().par_chunks_mut(4 * 256).for_each(|chunk| {
+    let apply_chunk = |chunk: &mut [u8]| {
         for p in chunk.chunks_exact_mut(4) {
             if p[3] == 0 {
                 continue;
             }
             let a = p[3] as f32 / 255.0;
-            let px = [p[0] as f32 / 255.0 / a, p[1] as f32 / 255.0 / a, p[2] as f32 / 255.0 / a, a];
-            let [r, g, b, na] = m.apply(px.map(|v| v.min(1.0)));
-            p[0] = (r * na * 255.0).round() as u8;
-            p[1] = (g * na * 255.0).round() as u8;
-            p[2] = (b * na * 255.0).round() as u8;
-            p[3] = (na * 255.0).round() as u8;
+            let inv_a = 1.0 / (255.0 * a);
+            let px = [(p[0] as f32 * inv_a).min(1.0), (p[1] as f32 * inv_a).min(1.0), (p[2] as f32 * inv_a).min(1.0), a];
+            let [r, g, b, na] = m.apply(px);
+            let scale = na * 255.0;
+            p[0] = (r * scale).round() as u8;
+            p[1] = (g * scale).round() as u8;
+            p[2] = (b * scale).round() as u8;
+            p[3] = scale.round() as u8;
         }
-    });
+    };
+    if allow_inner_parallel() {
+        pm.data_mut().par_chunks_mut(4 * 256).for_each(apply_chunk);
+    } else {
+        apply_chunk(pm.data_mut());
+    }
+}
+
+/// Fast box/area downscale of an RGBA pixmap by integer factor `d >= 2`.
+pub(crate) fn downscale_box_rgba(src: &[u8], w: usize, h: usize, d: usize) -> Option<Pixmap> {
+    let sw = w.div_ceil(d);
+    let sh = h.div_ceil(d);
+    let mut out = Pixmap::new(sw as u32, sh as u32)?;
+    let dst = out.data_mut();
+    let full_cnt = (d * d) as u32;
+    let full_recip = (((1u64 << 24) + full_cnt as u64 - 1) / full_cnt as u64) as u32;
+    let sstride = w * 4;
+    for sy in 0..sh {
+        let y0 = sy * d;
+        let y1 = (y0 + d).min(h);
+        let dy = y1 - y0;
+        let drow = &mut dst[sy * sw * 4..(sy + 1) * sw * 4];
+        let full_y = dy == d;
+        for sx in 0..sw {
+            let x0 = sx * d;
+            let x1 = (x0 + d).min(w);
+            let dx = x1 - x0;
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for y in y0..y1 {
+                let row = &src[y * sstride + x0 * 4..y * sstride + x1 * 4];
+                for p in row.chunks_exact(4) {
+                    r += p[0] as u32;
+                    g += p[1] as u32;
+                    b += p[2] as u32;
+                    a += p[3] as u32;
+                }
+            }
+            let o = sx * 4;
+            if full_y && dx == d {
+                drow[o] = ((r as u64 * full_recip as u64) >> 24) as u8;
+                drow[o + 1] = ((g as u64 * full_recip as u64) >> 24) as u8;
+                drow[o + 2] = ((b as u64 * full_recip as u64) >> 24) as u8;
+                drow[o + 3] = ((a as u64 * full_recip as u64) >> 24) as u8;
+            } else {
+                let cnt = (dx * dy) as u32;
+                let half = cnt >> 1;
+                drow[o] = ((r + half) / cnt) as u8;
+                drow[o + 1] = ((g + half) / cnt) as u8;
+                drow[o + 2] = ((b + half) / cnt) as u8;
+                drow[o + 3] = ((a + half) / cnt) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Fast box/area downscale of a 1-channel alpha buffer by integer factor `d >= 2`.
+pub(crate) fn downscale_box_alpha(src: &[u8], w: usize, h: usize, d: usize) -> (Vec<u8>, usize, usize) {
+    let sw = w.div_ceil(d);
+    let sh = h.div_ceil(d);
+    let mut dst = vec![0u8; sw * sh];
+    let full_cnt = (d * d) as u32;
+    let full_recip = (((1u64 << 24) + full_cnt as u64 - 1) / full_cnt as u64) as u32;
+    for sy in 0..sh {
+        let y0 = sy * d;
+        let y1 = (y0 + d).min(h);
+        let dy = y1 - y0;
+        let full_y = dy == d;
+        let drow = &mut dst[sy * sw..(sy + 1) * sw];
+        for sx in 0..sw {
+            let x0 = sx * d;
+            let x1 = (x0 + d).min(w);
+            let dx = x1 - x0;
+            let mut sum = 0u32;
+            for y in y0..y1 {
+                for &v in &src[y * w + x0..y * w + x1] {
+                    sum += v as u32;
+                }
+            }
+            drow[sx] = if full_y && dx == d {
+                ((sum as u64 * full_recip as u64) >> 24) as u8
+            } else {
+                let cnt = (dx * dy) as u32;
+                ((sum + (cnt >> 1)) / cnt) as u8
+            };
+        }
+    }
+    (dst, sw, sh)
+}
+
+/// Downscale factor for a given blur sigma.
+#[inline]
+pub(crate) fn blur_downscale_factor(sigma: f32, w: u32, h: u32) -> u32 {
+    let d = if sigma <= 6.0 { 1 } else { ((sigma / 3.0).floor() as u32).clamp(2, 8) };
+    if d == 1 || w < 4 * d || h < 4 * d { 1 } else { d }
+}
+
+/// Blur `pm` and return the (possibly downscaled) blurred pixmap + `(scale_x, scale_y)` to map it back.
+pub(crate) fn gaussian_blur_to_small(pm: &Pixmap, sigma: f32) -> Option<(Pixmap, f32, f32)> {
+    let d = blur_downscale_factor(sigma, pm.width(), pm.height());
+    if d <= 1 {
+        return None;
+    }
+    let (w, h) = (pm.width() as usize, pm.height() as usize);
+    let mut small = downscale_box_rgba(pm.data(), w, h, d as usize)?;
+    blur_exact(&mut small, sigma / d as f32);
+    let sx = w as f32 / small.width() as f32;
+    let sy = h as f32 / small.height() as f32;
+    Some((small, sx, sy))
 }
 
 /// In-place gaussian blur on a premultiplied pixmap.
 ///
 /// Large sigmas are computed on a downscaled copy and scaled back up
-/// (nearly the same visually, much faster). Rows are processed in parallel.
+/// (nearly the same visually, much faster).
 pub fn gaussian_blur(pm: &mut Pixmap, sigma: f32) {
     if sigma < 0.3 {
         return;
     }
-    let d = if sigma <= 6.0 { 1 } else { ((sigma / 3.0).floor() as u32).clamp(2, 8) };
-    if d == 1 || pm.width() < 4 * d || pm.height() < 4 * d {
+    let Some((small, sx, sy)) = gaussian_blur_to_small(pm, sigma) else {
         blur_exact(pm, sigma);
         return;
-    }
-    let (w, h) = (pm.width(), pm.height());
-    let (sw, sh) = (w.div_ceil(d), h.div_ceil(d));
-    let Some(mut small) = Pixmap::new(sw, sh) else { return blur_exact(pm, sigma) };
-    let (fx, fy) = (sw as f32 / w as f32, sh as f32 / h as f32);
-    let down = PixmapPaint { quality: FilterQuality::Bicubic, ..Default::default() };
-    small.draw_pixmap(0, 0, pm.as_ref(), &down, Transform::from_scale(fx, fy), None);
-    blur_exact(&mut small, sigma / d as f32);
+    };
     pm.fill(tiny_skia::Color::TRANSPARENT);
-    let up = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
-    pm.draw_pixmap(0, 0, small.as_ref(), &up, Transform::from_scale(1.0 / fx, 1.0 / fy), None);
+    if !blit_bilinear_scaled(pm, &small, Transform::from_scale(sx, sy), 1.0) {
+        let up = PixmapPaint { quality: FilterQuality::Bilinear, ..Default::default() };
+        pm.draw_pixmap(0, 0, small.as_ref(), &up, Transform::from_scale(sx, sy), None);
+    }
 }
 
 /// Full-resolution gaussian blur: 3 horizontal box-blur passes, transpose, 3 more passes.
@@ -181,52 +299,472 @@ pub fn blur_exact(pm: &mut Pixmap, sigma: f32) {
     transpose(&b, data, h, w);
 }
 
-/// 3 box-blur passes per row (parallel). The final result ends up in `buf`.
+/// 1-channel alpha gaussian blur, returning `(blurred_alpha, buf_w, buf_h, scale_x, scale_y)`.
+/// When `sigma > 6.0`, returns the downscaled blurred alpha directly so the caller can
+/// upscale-composite onto the destination in one pass without allocating a full-size buffer.
+pub(crate) fn gaussian_blur_alpha_small(src: &[u8], w: usize, h: usize, sigma: f32) -> (Vec<u8>, usize, usize, f32, f32) {
+    if sigma < 0.3 {
+        return (src.to_vec(), w, h, 1.0, 1.0);
+    }
+    let d = blur_downscale_factor(sigma, w as u32, h as u32) as usize;
+    if d > 1 {
+        let (mut small, sw, sh) = downscale_box_alpha(src, w, h, d);
+        blur_exact_alpha(&mut small, sw, sh, sigma / d as f32);
+        return (small, sw, sh, w as f32 / sw as f32, h as f32 / sh as f32);
+    }
+    let mut buf = src.to_vec();
+    blur_exact_alpha(&mut buf, w, h, sigma);
+    (buf, w, h, 1.0, 1.0)
+}
+
+/// Full-resolution 1-channel alpha gaussian blur (3 horizontal passes, transpose, 3 vertical passes).
+fn blur_exact_alpha(data: &mut [u8], w: usize, h: usize, sigma: f32) {
+    if sigma < 0.3 || w == 0 || h == 0 {
+        return;
+    }
+    let r = (((4.0 * sigma * sigma + 1.0).sqrt() / 2.0) - 0.5).round().max(1.0) as usize;
+    let mut a = data.to_vec();
+    let mut b = vec![0u8; a.len()];
+    blur_rows_alpha(&mut a, &mut b, w, r);
+    transpose_alpha(&a, &mut b, w, h);
+    blur_rows_alpha(&mut b, &mut a, h, r);
+    transpose_alpha(&b, data, h, w);
+}
+
+/// 3 box-blur passes per row (RGBA). The final result ends up in `buf`.
 fn blur_rows(buf: &mut [u8], tmp: &mut [u8], w: usize, _h: usize, r: usize) {
     let row = w * 4;
+    let parallel = allow_inner_parallel();
     for pass in 0..3 {
         let (src, dst): (&[u8], &mut [u8]) = if pass % 2 == 0 { (&*buf, &mut *tmp) } else { (&*tmp, &mut *buf) };
-        dst.par_chunks_mut(row).zip(src.par_chunks(row)).for_each(|(d, s)| blur_line(s, d, 0, 4, w, r));
+        if parallel {
+            dst.par_chunks_mut(row).zip(src.par_chunks(row)).for_each(|(d, s)| blur_line_rgba(s, d, w, r));
+        } else {
+            dst.chunks_exact_mut(row).zip(src.chunks_exact(row)).for_each(|(d, s)| blur_line_rgba(s, d, w, r));
+        }
     }
     // An odd number of passes → the result is in tmp; copy it back.
     buf.copy_from_slice(tmp);
 }
 
-/// Transpose an RGBA w×h image into h×w.
-fn transpose(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
-    dst.par_chunks_mut(h * 4).enumerate().for_each(|(x, out)| {
-        for y in 0..h {
-            let s = (y * w + x) * 4;
-            out[y * 4..y * 4 + 4].copy_from_slice(&src[s..s + 4]);
-        }
-    });
-}
-
-/// Box-blur one row/column: `n` pixels starting at `start`, spaced `stride` bytes apart.
-fn blur_line(src: &[u8], dst: &mut [u8], start: usize, stride: usize, n: usize, r: usize) {
-    let div = (2 * r + 1) as u32;
-    let mut sum = [0u32; 4];
-    let px = |i: usize| start + i * stride;
-    for i in 0..=r.min(n - 1) {
-        for c in 0..4 {
-            sum[c] += src[px(i) + c] as u32;
+/// 3 box-blur passes per row (1-channel alpha). The final result ends up in `buf`.
+fn blur_rows_alpha(buf: &mut [u8], tmp: &mut [u8], w: usize, r: usize) {
+    let parallel = allow_inner_parallel();
+    for pass in 0..3 {
+        let (src, dst): (&[u8], &mut [u8]) = if pass % 2 == 0 { (&*buf, &mut *tmp) } else { (&*tmp, &mut *buf) };
+        if parallel {
+            dst.par_chunks_mut(w).zip(src.par_chunks(w)).for_each(|(d, s)| blur_line_alpha(s, d, w, r));
+        } else {
+            dst.chunks_exact_mut(w).zip(src.chunks_exact(w)).for_each(|(d, s)| blur_line_alpha(s, d, w, r));
         }
     }
-    for i in 0..n {
-        let o = px(i);
-        for c in 0..4 {
-            dst[o + c] = (sum[c] / div) as u8;
+    buf.copy_from_slice(tmp);
+}
+
+/// Cache-friendly blocked transpose of an RGBA w×h image into h×w.
+fn transpose(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
+    const B: usize = 16;
+    if allow_inner_parallel() {
+        dst.par_chunks_mut(h * 4).enumerate().for_each(|(x, out)| {
+            for y in 0..h {
+                let s = (y * w + x) * 4;
+                out[y * 4..y * 4 + 4].copy_from_slice(&src[s..s + 4]);
+            }
+        });
+    } else {
+        let mut y0 = 0;
+        while y0 < h {
+            let y1 = (y0 + B).min(h);
+            let mut x0 = 0;
+            while x0 < w {
+                let x1 = (x0 + B).min(w);
+                for y in y0..y1 {
+                    let srow = y * w;
+                    for x in x0..x1 {
+                        let s = (srow + x) * 4;
+                        let d = (x * h + y) * 4;
+                        dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+                    }
+                }
+                x0 += B;
+            }
+            y0 += B;
         }
-        if i + r + 1 < n {
-            let a = px(i + r + 1);
-            for c in 0..4 {
-                sum[c] += src[a + c] as u32;
+    }
+}
+
+/// Cache-friendly blocked transpose of a 1-channel w×h buffer into h×w.
+fn transpose_alpha(src: &[u8], dst: &mut [u8], w: usize, h: usize) {
+    const B: usize = 16;
+    if allow_inner_parallel() {
+        dst.par_chunks_mut(h).enumerate().for_each(|(x, out)| {
+            for y in 0..h {
+                out[y] = src[y * w + x];
+            }
+        });
+    } else {
+        let mut y0 = 0;
+        while y0 < h {
+            let y1 = (y0 + B).min(h);
+            let mut x0 = 0;
+            while x0 < w {
+                let x1 = (x0 + B).min(w);
+                for y in y0..y1 {
+                    let srow = y * w;
+                    for x in x0..x1 {
+                        dst[x * h + y] = src[srow + x];
+                    }
+                }
+                x0 += B;
+            }
+            y0 += B;
+        }
+    }
+}
+
+/// Fast box-blur of one contiguous RGBA row (`n` pixels, 4 bytes/pixel) using fixed-point reciprocal.
+fn blur_line_rgba(src: &[u8], dst: &mut [u8], n: usize, r: usize) {
+    if n == 0 {
+        return;
+    }
+    let div = (2 * r + 1) as u64;
+    let recip = ((1u64 << 24) + div - 1) / div;
+    let mut s0 = 0u32;
+    let mut s1 = 0u32;
+    let mut s2 = 0u32;
+    let mut s3 = 0u32;
+    let init_end = r.min(n - 1);
+    for i in 0..=init_end {
+        let o = i * 4;
+        s0 += src[o] as u32;
+        s1 += src[o + 1] as u32;
+        s2 += src[o + 2] as u32;
+        s3 += src[o + 3] as u32;
+    }
+    if n > 2 * r + 1 {
+        // Left edge: i in 0..r (only add right)
+        for i in 0..r {
+            let o = i * 4;
+            dst[o] = ((s0 as u64 * recip) >> 24) as u8;
+            dst[o + 1] = ((s1 as u64 * recip) >> 24) as u8;
+            dst[o + 2] = ((s2 as u64 * recip) >> 24) as u8;
+            dst[o + 3] = ((s3 as u64 * recip) >> 24) as u8;
+            let a = (i + r + 1) * 4;
+            s0 += src[a] as u32;
+            s1 += src[a + 1] as u32;
+            s2 += src[a + 2] as u32;
+            s3 += src[a + 3] as u32;
+        }
+        // Interior: i in r .. n - r - 1 (branchless sliding window)
+        let mid_end = n - r - 1;
+        for i in r..mid_end {
+            let o = i * 4;
+            dst[o] = ((s0 as u64 * recip) >> 24) as u8;
+            dst[o + 1] = ((s1 as u64 * recip) >> 24) as u8;
+            dst[o + 2] = ((s2 as u64 * recip) >> 24) as u8;
+            dst[o + 3] = ((s3 as u64 * recip) >> 24) as u8;
+            let a = (i + r + 1) * 4;
+            let d = (i - r) * 4;
+            s0 = s0 + src[a] as u32 - src[d] as u32;
+            s1 = s1 + src[a + 1] as u32 - src[d + 1] as u32;
+            s2 = s2 + src[a + 2] as u32 - src[d + 2] as u32;
+            s3 = s3 + src[a + 3] as u32 - src[d + 3] as u32;
+        }
+        // Right edge: i in mid_end..n (only subtract left)
+        for i in mid_end..n {
+            let o = i * 4;
+            dst[o] = ((s0 as u64 * recip) >> 24) as u8;
+            dst[o + 1] = ((s1 as u64 * recip) >> 24) as u8;
+            dst[o + 2] = ((s2 as u64 * recip) >> 24) as u8;
+            dst[o + 3] = ((s3 as u64 * recip) >> 24) as u8;
+            let d = (i - r) * 4;
+            s0 -= src[d] as u32;
+            s1 -= src[d + 1] as u32;
+            s2 -= src[d + 2] as u32;
+            s3 -= src[d + 3] as u32;
+        }
+    } else {
+        for i in 0..n {
+            let o = i * 4;
+            dst[o] = ((s0 as u64 * recip) >> 24) as u8;
+            dst[o + 1] = ((s1 as u64 * recip) >> 24) as u8;
+            dst[o + 2] = ((s2 as u64 * recip) >> 24) as u8;
+            dst[o + 3] = ((s3 as u64 * recip) >> 24) as u8;
+            if i + r + 1 < n {
+                let a = (i + r + 1) * 4;
+                s0 += src[a] as u32;
+                s1 += src[a + 1] as u32;
+                s2 += src[a + 2] as u32;
+                s3 += src[a + 3] as u32;
+            }
+            if i >= r {
+                let d = (i - r) * 4;
+                s0 -= src[d] as u32;
+                s1 -= src[d + 1] as u32;
+                s2 -= src[d + 2] as u32;
+                s3 -= src[d + 3] as u32;
             }
         }
-        if i >= r {
-            let d = px(i - r);
-            for c in 0..4 {
-                sum[c] -= src[d + c] as u32;
+    }
+}
+
+/// Fast box-blur of one contiguous 1-channel alpha row (`n` pixels).
+fn blur_line_alpha(src: &[u8], dst: &mut [u8], n: usize, r: usize) {
+    if n == 0 {
+        return;
+    }
+    let div = (2 * r + 1) as u64;
+    let recip = ((1u64 << 24) + div - 1) / div;
+    let mut sum = 0u32;
+    let init_end = r.min(n - 1);
+    for &v in &src[..=init_end] {
+        sum += v as u32;
+    }
+    if n > 2 * r + 1 {
+        for i in 0..r {
+            dst[i] = ((sum as u64 * recip) >> 24) as u8;
+            sum += src[i + r + 1] as u32;
+        }
+        let mid_end = n - r - 1;
+        for i in r..mid_end {
+            dst[i] = ((sum as u64 * recip) >> 24) as u8;
+            sum = sum + src[i + r + 1] as u32 - src[i - r] as u32;
+        }
+        for i in mid_end..n {
+            dst[i] = ((sum as u64 * recip) >> 24) as u8;
+            sum -= src[i - r] as u32;
+        }
+    } else {
+        for i in 0..n {
+            dst[i] = ((sum as u64 * recip) >> 24) as u8;
+            if i + r + 1 < n {
+                sum += src[i + r + 1] as u32;
+            }
+            if i >= r {
+                sum -= src[i - r] as u32;
+            }
+        }
+    }
+}
+
+/// Fast integer bilinear blitter for axis-aligned scale + translate transforms.
+/// Returns `false` if `ts` has rotation/skew/negative scale (caller falls back to tiny-skia).
+pub(crate) fn blit_bilinear_scaled(dst: &mut Pixmap, src: &Pixmap, ts: Transform, opacity: f32) -> bool {
+    if ts.kx != 0.0 || ts.ky != 0.0 || ts.sx <= 0.0 || ts.sy <= 0.0 {
+        return false;
+    }
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 || opacity <= 0.0 {
+        return true;
+    }
+    let x0 = (ts.tx.floor() as i32).max(0);
+    let y0 = (ts.ty.floor() as i32).max(0);
+    let x1 = ((ts.tx + sw as f32 * ts.sx).ceil() as i32).min(dw);
+    let y1 = ((ts.ty + sh as f32 * ts.sy).ceil() as i32).min(dh);
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+
+    let inv_sx = 1.0 / ts.sx;
+    let inv_sy = 1.0 / ts.sy;
+    let span_w = (x1 - x0) as usize;
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(span_w);
+    let max_sx = sw - 1;
+    let max_sy = sh - 1;
+    for dx in x0..x1 {
+        let fx = (dx as f32 + 0.5 - ts.tx) * inv_sx - 0.5;
+        let ix = fx.floor() as i32;
+        let wx = ((fx - ix as f32) * 256.0 + 0.5) as i32;
+        let (ix0, ix1, w) = if ix < 0 {
+            (0usize, 0usize, 0u32)
+        } else if ix >= max_sx {
+            (max_sx as usize, max_sx as usize, 0u32)
+        } else {
+            (ix as usize, (ix + 1) as usize, wx.clamp(0, 256) as u32)
+        };
+        x_lut.push((ix0 * 4, ix1 * 4, w));
+    }
+
+    let sdata = src.data();
+    let sstride = (sw as usize) * 4;
+    let dstride = (dw as usize) * 4;
+    let ddata = dst.data_mut();
+    let full_opacity = opacity >= 0.999;
+    let op_u = (opacity.clamp(0.0, 1.0) * 256.0 + 0.5) as u32;
+
+    for dy in y0..y1 {
+        let fy = (dy as f32 + 0.5 - ts.ty) * inv_sy - 0.5;
+        let iy = fy.floor() as i32;
+        let wy_raw = ((fy - iy as f32) * 256.0 + 0.5) as i32;
+        let (iy0, iy1, wy) = if iy < 0 {
+            (0usize, 0usize, 0u32)
+        } else if iy >= max_sy {
+            (max_sy as usize, max_sy as usize, 0u32)
+        } else {
+            (iy as usize, (iy + 1) as usize, wy_raw.clamp(0, 256) as u32)
+        };
+        let iwy = 256 - wy;
+        let row0 = &sdata[iy0 * sstride..iy0 * sstride + sstride];
+        let row1 = &sdata[iy1 * sstride..iy1 * sstride + sstride];
+        let drow = &mut ddata[(dy as usize) * dstride + (x0 as usize) * 4..(dy as usize) * dstride + (x1 as usize) * 4];
+
+        if full_opacity {
+            for (dpx, &(o0, o1, wx)) in drow.chunks_exact_mut(4).zip(&x_lut) {
+                let iwx = 256 - wx;
+                let a0 = row0[o0 + 3] as u32 * iwx + row0[o1 + 3] as u32 * wx;
+                let a1 = row1[o0 + 3] as u32 * iwx + row1[o1 + 3] as u32 * wx;
+                let a = (a0 * iwy + a1 * wy + 32768) >> 16;
+                if a == 0 {
+                    continue;
+                }
+                let r0 = row0[o0] as u32 * iwx + row0[o1] as u32 * wx;
+                let r1 = row1[o0] as u32 * iwx + row1[o1] as u32 * wx;
+                let r = (r0 * iwy + r1 * wy + 32768) >> 16;
+
+                let g0 = row0[o0 + 1] as u32 * iwx + row0[o1 + 1] as u32 * wx;
+                let g1 = row1[o0 + 1] as u32 * iwx + row1[o1 + 1] as u32 * wx;
+                let g = (g0 * iwy + g1 * wy + 32768) >> 16;
+
+                let b0 = row0[o0 + 2] as u32 * iwx + row0[o1 + 2] as u32 * wx;
+                let b1 = row1[o0 + 2] as u32 * iwx + row1[o1 + 2] as u32 * wx;
+                let b = (b0 * iwy + b1 * wy + 32768) >> 16;
+
+                if a >= 255 {
+                    dpx[0] = r as u8;
+                    dpx[1] = g as u8;
+                    dpx[2] = b as u8;
+                    dpx[3] = 255;
+                } else {
+                    let inv_a = 255 - a;
+                    dpx[0] = (r + div255(dpx[0] as u32 * inv_a)).min(255) as u8;
+                    dpx[1] = (g + div255(dpx[1] as u32 * inv_a)).min(255) as u8;
+                    dpx[2] = (b + div255(dpx[2] as u32 * inv_a)).min(255) as u8;
+                    dpx[3] = (a + div255(dpx[3] as u32 * inv_a)).min(255) as u8;
+                }
+            }
+        } else {
+            for (dpx, &(o0, o1, wx)) in drow.chunks_exact_mut(4).zip(&x_lut) {
+                let iwx = 256 - wx;
+                let a0 = row0[o0 + 3] as u32 * iwx + row0[o1 + 3] as u32 * wx;
+                let a1 = row1[o0 + 3] as u32 * iwx + row1[o1 + 3] as u32 * wx;
+                let a = (((a0 * iwy + a1 * wy + 32768) >> 16) * op_u + 128) >> 8;
+                if a == 0 {
+                    continue;
+                }
+                let r0 = row0[o0] as u32 * iwx + row0[o1] as u32 * wx;
+                let r1 = row1[o0] as u32 * iwx + row1[o1] as u32 * wx;
+                let r = (((r0 * iwy + r1 * wy + 32768) >> 16) * op_u + 128) >> 8;
+
+                let g0 = row0[o0 + 1] as u32 * iwx + row0[o1 + 1] as u32 * wx;
+                let g1 = row1[o0 + 1] as u32 * iwx + row1[o1 + 1] as u32 * wx;
+                let g = (((g0 * iwy + g1 * wy + 32768) >> 16) * op_u + 128) >> 8;
+
+                let b0 = row0[o0 + 2] as u32 * iwx + row0[o1 + 2] as u32 * wx;
+                let b1 = row1[o0 + 2] as u32 * iwx + row1[o1 + 2] as u32 * wx;
+                let b = (((b0 * iwy + b1 * wy + 32768) >> 16) * op_u + 128) >> 8;
+
+                let inv_a = 255 - a;
+                dpx[0] = (r + div255(dpx[0] as u32 * inv_a)).min(255) as u8;
+                dpx[1] = (g + div255(dpx[1] as u32 * inv_a)).min(255) as u8;
+                dpx[2] = (b + div255(dpx[2] as u32 * inv_a)).min(255) as u8;
+                dpx[3] = (a + div255(dpx[3] as u32 * inv_a)).min(255) as u8;
+            }
+        }
+    }
+    true
+}
+
+/// Composite a 1-channel blurred alpha mask tinted with `color` directly onto `dst`
+/// with axis-aligned scale + translate (`ts`). Used by `Effect::Shadow` to avoid
+/// allocating intermediate RGBA shadow pixmaps.
+pub(crate) fn blit_alpha_tinted_scaled(dst: &mut Pixmap, alpha: &[u8], aw: usize, ah: usize, ts: Transform, color: Color) {
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    if dw == 0 || dh == 0 || aw == 0 || ah == 0 || color.a == 0 {
+        return;
+    }
+    let x0 = (ts.tx.floor() as i32).max(0);
+    let y0 = (ts.ty.floor() as i32).max(0);
+    let x1 = ((ts.tx + aw as f32 * ts.sx).ceil() as i32).min(dw);
+    let y1 = ((ts.ty + ah as f32 * ts.sy).ceil() as i32).min(dh);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let inv_sx = 1.0 / ts.sx;
+    let inv_sy = 1.0 / ts.sy;
+    let max_sx = aw as i32 - 1;
+    let max_sy = ah as i32 - 1;
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity((x1 - x0) as usize);
+    for dx in x0..x1 {
+        let fx = (dx as f32 + 0.5 - ts.tx) * inv_sx - 0.5;
+        let ix = fx.floor() as i32;
+        let wx = ((fx - ix as f32) * 256.0 + 0.5) as i32;
+        let (ix0, ix1, w) = if ix < 0 {
+            (0usize, 0usize, 0u32)
+        } else if ix >= max_sx {
+            (max_sx as usize, max_sx as usize, 0u32)
+        } else {
+            (ix as usize, (ix + 1) as usize, wx.clamp(0, 256) as u32)
+        };
+        x_lut.push((ix0, ix1, w));
+    }
+
+    let dstride = (dw as usize) * 4;
+    let ddata = dst.data_mut();
+    let (cr, cg, cb, ca) = (color.r as u32, color.g as u32, color.b as u32, color.a as u32);
+    let is_black = cr == 0 && cg == 0 && cb == 0;
+
+    for dy in y0..y1 {
+        let fy = (dy as f32 + 0.5 - ts.ty) * inv_sy - 0.5;
+        let iy = fy.floor() as i32;
+        let wy_raw = ((fy - iy as f32) * 256.0 + 0.5) as i32;
+        let (iy0, iy1, wy) = if iy < 0 {
+            (0usize, 0usize, 0u32)
+        } else if iy >= max_sy {
+            (max_sy as usize, max_sy as usize, 0u32)
+        } else {
+            (iy as usize, (iy + 1) as usize, wy_raw.clamp(0, 256) as u32)
+        };
+        let iwy = 256 - wy;
+        let row0 = &alpha[iy0 * aw..iy0 * aw + aw];
+        let row1 = &alpha[iy1 * aw..iy1 * aw + aw];
+        let drow = &mut ddata[(dy as usize) * dstride + (x0 as usize) * 4..(dy as usize) * dstride + (x1 as usize) * 4];
+
+        if is_black {
+            for (dpx, &(i0, i1, wx)) in drow.chunks_exact_mut(4).zip(&x_lut) {
+                let iwx = 256 - wx;
+                let m0 = row0[i0] as u32 * iwx + row0[i1] as u32 * wx;
+                let m1 = row1[i0] as u32 * iwx + row1[i1] as u32 * wx;
+                let m = (m0 * iwy + m1 * wy + 32768) >> 16;
+                if m == 0 {
+                    continue;
+                }
+                let a = div255(m * ca);
+                let inv_a = 255 - a;
+                dpx[0] = div255(dpx[0] as u32 * inv_a) as u8;
+                dpx[1] = div255(dpx[1] as u32 * inv_a) as u8;
+                dpx[2] = div255(dpx[2] as u32 * inv_a) as u8;
+                dpx[3] = (a + div255(dpx[3] as u32 * inv_a)).min(255) as u8;
+            }
+        } else {
+            for (dpx, &(i0, i1, wx)) in drow.chunks_exact_mut(4).zip(&x_lut) {
+                let iwx = 256 - wx;
+                let m0 = row0[i0] as u32 * iwx + row0[i1] as u32 * wx;
+                let m1 = row1[i0] as u32 * iwx + row1[i1] as u32 * wx;
+                let m = (m0 * iwy + m1 * wy + 32768) >> 16;
+                if m == 0 {
+                    continue;
+                }
+                let a = div255(m * ca);
+                let inv_a = 255 - a;
+                let sr = div255(cr * a);
+                let sg = div255(cg * a);
+                let sb = div255(cb * a);
+                dpx[0] = (sr + div255(dpx[0] as u32 * inv_a)).min(255) as u8;
+                dpx[1] = (sg + div255(dpx[1] as u32 * inv_a)).min(255) as u8;
+                dpx[2] = (sb + div255(dpx[2] as u32 * inv_a)).min(255) as u8;
+                dpx[3] = (a + div255(dpx[3] as u32 * inv_a)).min(255) as u8;
             }
         }
     }
@@ -236,10 +774,10 @@ fn blur_line(src: &[u8], dst: &mut [u8], start: usize, stride: usize, n: usize, 
 pub fn tint(pm: &mut Pixmap, color: Color) {
     let ca = color.a as u32;
     for p in pm.data_mut().chunks_exact_mut(4) {
-        let a = p[3] as u32 * ca / 255;
-        p[0] = (color.r as u32 * a / 255) as u8;
-        p[1] = (color.g as u32 * a / 255) as u8;
-        p[2] = (color.b as u32 * a / 255) as u8;
+        let a = div255(p[3] as u32 * ca);
+        p[0] = div255(color.r as u32 * a) as u8;
+        p[1] = div255(color.g as u32 * a) as u8;
+        p[2] = div255(color.b as u32 * a) as u8;
         p[3] = a as u8;
     }
 }
@@ -403,35 +941,45 @@ pub fn warp_quad(dst: &mut Pixmap, src: &Pixmap, rect: (f32, f32, f32, f32), qua
         [sdata[i] as f32, sdata[i + 1] as f32, sdata[i + 2] as f32, sdata[i + 3] as f32]
     };
     let row = (dw * 4) as usize;
-    dst.data_mut()
-        .par_chunks_mut(row)
-        .enumerate()
-        .skip(miny as usize)
-        .take((maxy - miny) as usize)
-        .for_each(|(y, line)| {
-            for x in minx..maxx {
-                let Some((u, v)) = apply_h(&inv, x as f64 + 0.5, y as f64 + 0.5) else { continue };
-                let (u, v) = (u as f32 - 0.5, v as f32 - 0.5);
-                if u < rx - 1.0 || v < ry - 1.0 || u > rx + rw || v > ry + rh {
-                    continue;
-                }
-                let (x0, y0) = (u.floor() as i64, v.floor() as i64);
-                let (fx, fy) = (u - x0 as f32, v - y0 as f32);
-                let (a, b, c, d) = (sample(x0, y0), sample(x0 + 1, y0), sample(x0, y0 + 1), sample(x0 + 1, y0 + 1));
-                let mut px = [0f32; 4];
-                for k in 0..4 {
-                    px[k] = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy;
-                }
-                if px[3] <= 0.0 {
-                    continue;
-                }
-                let o = (x * 4) as usize;
-                let inv_a = 1.0 - px[3] / 255.0;
-                for k in 0..4 {
-                    line[o + k] = (px[k] + line[o + k] as f32 * inv_a).round().min(255.0) as u8;
-                }
+    let warp_row = |(y, line): (usize, &mut [u8])| {
+        for x in minx..maxx {
+            let Some((u, v)) = apply_h(&inv, x as f64 + 0.5, y as f64 + 0.5) else { continue };
+            let (u, v) = (u as f32 - 0.5, v as f32 - 0.5);
+            if u < rx - 1.0 || v < ry - 1.0 || u > rx + rw || v > ry + rh {
+                continue;
             }
-        });
+            let (x0, y0) = (u.floor() as i64, v.floor() as i64);
+            let (fx, fy) = (u - x0 as f32, v - y0 as f32);
+            let (a, b, c, d) = (sample(x0, y0), sample(x0 + 1, y0), sample(x0, y0 + 1), sample(x0 + 1, y0 + 1));
+            let mut px = [0f32; 4];
+            for k in 0..4 {
+                px[k] = (a[k] * (1.0 - fx) + b[k] * fx) * (1.0 - fy) + (c[k] * (1.0 - fx) + d[k] * fx) * fy;
+            }
+            if px[3] <= 0.0 {
+                continue;
+            }
+            let o = (x * 4) as usize;
+            let inv_a = 1.0 - px[3] / 255.0;
+            for k in 0..4 {
+                line[o + k] = (px[k] + line[o + k] as f32 * inv_a).round().min(255.0) as u8;
+            }
+        }
+    };
+    if allow_inner_parallel() {
+        dst.data_mut()
+            .par_chunks_mut(row)
+            .enumerate()
+            .skip(miny as usize)
+            .take((maxy - miny) as usize)
+            .for_each(warp_row);
+    } else {
+        dst.data_mut()
+            .chunks_exact_mut(row)
+            .enumerate()
+            .skip(miny as usize)
+            .take((maxy - miny) as usize)
+            .for_each(warp_row);
+    }
 }
 
 #[cfg(test)]

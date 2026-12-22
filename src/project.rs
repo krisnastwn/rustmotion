@@ -433,33 +433,58 @@ impl Composition {
         }
     }
 
-    /// Render in parallel per chunk, sending frames in order to ffmpeg's stdin.
+    /// Render in parallel per chunk while overlapping ffmpeg stdin writes on a dedicated
+    /// writer thread (bounded channel keeps memory low and avoids stop-and-wait stalls).
     fn pipe_frames(&self, child: &mut std::process::Child, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, frames: &[i64], transparent: bool) -> Result<(), String> {
         let mut stdin = child.stdin.take().ok_or("ffmpeg stdin is not available")?;
         let pool = self.pool(opts)?;
-        let chunk = pool.current_num_threads() * 4;
+        let chunk = pool.current_num_threads().clamp(4, 16);
         let t0 = Instant::now();
-        let mut done = 0;
-        for part in frames.chunks(chunk) {
-            opts.check_cancel()?;
-            let rendered: Vec<Pixmap> = pool.install(|| {
-                part.par_iter()
-                    .map(|&i| {
-                        let mut pm = self.render_scaled(i, props, opts.scale);
-                        if transparent {
-                            demultiply(&mut pm);
-                        }
-                        pm
-                    })
-                    .collect()
+        let total = frames.len() as i64;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Pixmap>>(2);
+
+        std::thread::scope(|s| {
+            let writer = s.spawn(move || -> Result<(), String> {
+                let mut done = 0i64;
+                while let Ok(batch) = rx.recv() {
+                    for pm in &batch {
+                        stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg stopped: {e}"))?;
+                    }
+                    done += batch.len() as i64;
+                    self.progress(opts, done, total, t0);
+                }
+                drop(stdin);
+                Ok(())
             });
-            for pm in &rendered {
-                stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg stopped: {e}"))?;
+
+            let mut prod_err: Option<String> = None;
+            for part in frames.chunks(chunk) {
+                if let Err(e) = opts.check_cancel() {
+                    prod_err = Some(e);
+                    break;
+                }
+                let rendered: Vec<Pixmap> = pool.install(|| {
+                    part.par_iter()
+                        .map(|&i| {
+                            let mut pm = self.render_scaled(i, props, opts.scale);
+                            if transparent {
+                                demultiply(&mut pm);
+                            }
+                            pm
+                        })
+                        .collect()
+                });
+                if tx.send(rendered).is_err() {
+                    break;
+                }
             }
-            done += part.len();
-            self.progress(opts, done as i64, frames.len() as i64, t0);
-        }
-        Ok(())
+            drop(tx);
+            let write_res = writer.join().map_err(|_| "ffmpeg writer thread panicked".to_string())?;
+            if let Some(e) = prod_err {
+                return Err(e);
+            }
+            write_res
+        })
     }
 
     /// Write each frame as a PNG (with alpha). File names use the original frame number.
