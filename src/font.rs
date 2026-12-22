@@ -230,6 +230,26 @@ const WIDE_BOLD: &[&str] = &[
     "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
 ];
 
+/// Global bounded cache for origin-relative `(0, 0)` text layouts so repeated frames
+/// (and moving/translating text!) skip rustybuzz shaping & glyph outline reconstruction.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextCacheKey {
+    primary_ptr: usize,
+    face_count: usize,
+    var_bits: Vec<(u32, u32)>,
+    text: String,
+    size: u32,
+    align: u8,
+    line_height: u32,
+    letter_spacing: u32,
+    max_width: Option<u32>,
+}
+
+fn text_layout_cache() -> &'static Mutex<HashMap<TextCacheKey, Arc<TextLayout>>> {
+    static CACHE: OnceLock<Mutex<HashMap<TextCacheKey, Arc<TextLayout>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 fn font_file_cache() -> &'static Mutex<HashMap<std::path::PathBuf, Arc<Vec<u8>>>> {
     static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, Arc<Vec<u8>>>>> = OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -529,6 +549,43 @@ impl Font {
         }
     }
 
+    /// Cached full text layout at origin `(0, 0)` — callers translate by `(x, y)` at draw time.
+    /// Eliminates redundant rustybuzz shaping & outline building across frames.
+    pub fn layout_text_cached(
+        &self,
+        text: &str,
+        size: f32,
+        align: Align,
+        line_height: f32,
+        letter_spacing: f32,
+        max_width: Option<f32>,
+    ) -> Arc<TextLayout> {
+        let key = TextCacheKey {
+            primary_ptr: self.faces.first().map_or(0, |f| Arc::as_ptr(f) as usize),
+            face_count: self.faces.len(),
+            var_bits: self.variations.iter().map(|v| (v.tag.0, v.value.to_bits())).collect(),
+            text: text.to_string(),
+            size: size.to_bits(),
+            align: align as u8,
+            line_height: line_height.to_bits(),
+            letter_spacing: letter_spacing.to_bits(),
+            max_width: max_width.map(f32::to_bits),
+        };
+        if let Ok(c) = text_layout_cache().lock() {
+            if let Some(hit) = c.get(&key) {
+                return hit.clone();
+            }
+        }
+        let built = Arc::new(self.layout_text(text, 0.0, 0.0, size, align, line_height, letter_spacing, max_width));
+        if let Ok(mut c) = text_layout_cache().lock() {
+            if c.len() >= 2048 {
+                c.clear();
+            }
+            c.insert(key, built.clone());
+        }
+        built
+    }
+
     /// Full text layout: outlines + colour emoji.
     #[allow(clippy::too_many_arguments)]
     pub fn layout_text(
@@ -732,8 +789,17 @@ mod tests {
 
     #[test]
     fn kerning_reduces_width() {
-        let Some(f) = dejavu() else { return };
-        // "AV" has a kerning pair in DejaVu Sans.
+        // Test against a font that has an "AV" kerning pair (DejaVu Sans / Inter / Arial).
+        let Some(f) = Font::find(&[
+            "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+        ])
+        .ok() else {
+            return;
+        };
         let pair = f.measure("AV", 100.0, 0.0);
         let sep = f.measure("A", 100.0, 0.0) + f.measure("V", 100.0, 0.0);
         assert!(pair < sep - 1.0, "AV={pair} A+V={sep}");

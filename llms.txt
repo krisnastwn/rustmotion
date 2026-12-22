@@ -10,8 +10,9 @@
 
 ## Core Source Modules
 - [src/lib.rs](src/lib.rs): `Ctx`, `prelude::*` exports.
-- [src/node.rs](src/node.rs): Scene tree (`Node`), shapes, text, `ken_burns`, `vignette`, `Series`, modifiers.
-- [src/project.rs](src/project.rs): `Project`, `Composition`, `RenderOptions`, CLI (`list`, `inspect`, `validate`, `sheet`, `render`, `still`, `merge`, `studio`).
+- [src/node.rs](src/node.rs): Scene tree (`Node`), shapes, text, `ken_burns`, `vignette`, `image_cover`, `image_contain`, `vstack`/`hstack`/`center_in`, `.cached()`, `safe_zone_overlay`, `Series`, modifiers.
+- [src/project.rs](src/project.rs): `Project`, `Composition` presets, `RenderOptions` (`--preset`, `--loudnorm`, `--hw`), buffer-pooled streaming render, CLI (`list`, `inspect`, `validate`, `sheet`, `render`, `still`, `merge`, `studio`).
+- [src/spec.rs](src/spec.rs): Declarative JSON video spec loader (`load_spec`, `parse_spec`) powering the standalone `rustmotion` binary (`render-spec`, `sheet-spec`, `inspect-spec`, `validate-spec`).
 - [src/anim.rs](src/anim.rs): `interpolate`, `interpolate_clamped`, `Easing`, `spring`, `SpringConfig`.
 - [src/captions.rs](src/captions.rs): SRT/VTT/Whisper JSON loader, `tiktok_pages`, `captions_at`, `subtitle_at`.
 - [src/audio.rs](src/audio.rs): Multi-track `Audio` mixing, fades, trimming, `volume_fn`, `playback_rate`, `pitch`.

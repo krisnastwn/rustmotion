@@ -442,14 +442,21 @@ src/project.rs  Composition, typed props, calculate_metadata, parallel render â†
 `rustmotion` includes first-class CLI ergonomics and documentation for coding & video-production AI agents (see [`AGENTS.md`](AGENTS.md) and [`llms.txt`](llms.txt)):
 
 ```sh
-cargo run --release -- list --json                                              # structured composition & props schema
-cargo run --release -- validate Intro --props-file props.json --json            # validate props, metadata & boundary frames
-cargo run --release -- inspect Intro --props-file props.json --json             # resolved duration, sequences & audio tracks
-cargo run --release -- sheet Intro qc.png --count 9 --cols 3 --scale 0.35 --json # single contact-sheet PNG for visual QC
-cargo run --release -- render Intro out/intro.mp4 --hw --props-file props.json --json
+cargo run --release -- list --json                                                           # structured composition & props schema
+cargo run --release -- validate Intro --props-file props.json --json                         # validate props, metadata & boundary frames
+cargo run --release -- inspect Intro --props-file props.json --json                          # resolved duration, sequences & audio tracks
+cargo run --release -- sheet Intro qc.png --count 9 --cols 3 --scale 0.35 --safe-zones --json # labeled contact-sheet PNG + safe zones for QC
+cargo run --release -- render Intro out/intro.mp4 --hw --preset fast --loudnorm -14 --props-file props.json --json
 ```
 
-Explainer/Shorts fast-path helpers in `prelude::*`: `ken_burns(&pixmap, ctx, 1.0, 1.18, -80.0, -40.0)` and `vignette(ctx, 0.05, 0.72)`.
+**Zero-compile declarative JSON runner** (`rustmotion` binary):
+```sh
+cargo run --release --bin rustmotion -- validate-spec scene.json --json
+cargo run --release --bin rustmotion -- sheet-spec    scene.json qc.png --safe-zones --json
+cargo run --release --bin rustmotion -- render-spec   scene.json out.mp4 --hw --loudnorm -14 --json
+```
+
+Explainer/Shorts helpers in `prelude::*`: `ken_burns`, `vignette`, `image_cover`, `image_contain`, `vstack`, `hstack`, `center_in`, `safe_zone_overlay`, `.cached("key")`, and `Composition::hd_1080p` / `shorts_1080x1920` / `uhd_4k` / `square_1080`.
 
 ## License
 MIT â€” see [LICENSE](LICENSE).

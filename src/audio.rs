@@ -218,7 +218,8 @@ fn write_volume_cmds(a: &Audio, label: &str, frames: i64, fps: f32, path: &std::
 /// Also returns temporary files that must be deleted after rendering.
 /// If `with_base`, input 0 is a silent track that is mixed in (for audio-only export).
 /// `cut` (seconds) trims the start of the mix (for partial-frame renders).
-pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_base: bool, cut: f32) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
+/// If `loudnorm` is `Some(target_lufs)` (e.g. `-14.0`), appends an EBU R128 `loudnorm` filter.
+pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_base: bool, cut: f32, loudnorm: Option<f32>) -> (Vec<String>, Option<String>, Vec<std::path::PathBuf>) {
     let mut temps = Vec::new();
     let mut inputs = Vec::new();
     let mut filters = Vec::new();
@@ -282,11 +283,18 @@ pub(crate) fn ffmpeg_args(tracks: &[Audio], fps: f32, comp_duration: i64, with_b
         return (inputs, None, temps);
     }
     let count = n + with_base as usize;
+    let mut post = Vec::new();
     if cut > 0.0 {
-        filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[mix]"));
-        filters.push(format!("[mix]atrim=start={cut:.6},asetpts=PTS-STARTPTS[aout]"));
-    } else {
+        post.push(format!("atrim=start={cut:.6},asetpts=PTS-STARTPTS"));
+    }
+    if let Some(lufs) = loudnorm {
+        post.push(format!("loudnorm=I={lufs:.1}:TP=-1.5:LRA=11"));
+    }
+    if post.is_empty() {
         filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[aout]"));
+    } else {
+        filters.push(format!("{labels}amix=inputs={count}:normalize=0:dropout_transition=0[mix]"));
+        filters.push(format!("[mix]{}[aout]", post.join(",")));
     }
     (inputs, Some(filters.join(";")), temps)
 }
@@ -305,7 +313,7 @@ mod tests {
     #[test]
     fn rate_and_pitch_filters() {
         let a = Audio::new("x.wav").playback_rate(2.0).pitch(12.0);
-        let (_, f, _) = ffmpeg_args(&[a], 30.0, 60, false, 0.0);
+        let (_, f, _) = ffmpeg_args(&[a], 30.0, 60, false, 0.0, None);
         let f = f.unwrap();
         assert!(f.contains("duration=4.0000"), "2 s of composition consume 4 s of source: {f}");
         assert!(f.contains("atempo=2.000000") && f.contains("asetrate=96000.00") && f.contains("atempo=0.500000"), "{f}");

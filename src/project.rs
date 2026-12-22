@@ -146,6 +146,26 @@ impl Composition {
         self
     }
 
+    /// 1920×1080 Full HD landscape composition preset.
+    pub fn hd_1080p(id: impl Into<String>, fps: f32, duration_in_frames: i64, component: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
+        Self::new(id, 1920, 1080, fps, duration_in_frames, component)
+    }
+
+    /// 1080×1920 vertical Shorts / Reels / TikTok composition preset.
+    pub fn shorts_1080x1920(id: impl Into<String>, fps: f32, duration_in_frames: i64, component: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
+        Self::new(id, 1080, 1920, fps, duration_in_frames, component)
+    }
+
+    /// 3840×2160 4K UHD landscape composition preset.
+    pub fn uhd_4k(id: impl Into<String>, fps: f32, duration_in_frames: i64, component: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
+        Self::new(id, 3840, 2160, fps, duration_in_frames, component)
+    }
+
+    /// 1080×1080 square social composition preset.
+    pub fn square_1080(id: impl Into<String>, fps: f32, duration_in_frames: i64, component: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Self {
+        Self::new(id, 1080, 1080, fps, duration_in_frames, component)
+    }
+
     fn spec(mut self, key: impl Into<String>, kind: PropKind, default: String) -> Self {
         let key = key.into();
         self.default_props.insert(key.clone(), default.clone());
@@ -272,16 +292,20 @@ impl Composition {
         self.render_scaled(frame, props, 1.0)
     }
 
-    /// Render with a scale factor (e.g. 0.5 for a faster preview).
-    pub fn render_scaled(&self, frame: i64, props: &Arc<HashMap<String, String>>, scale: f32) -> Pixmap {
-        let w = ((self.width as f32 * scale).round() as u32).max(1);
-        let h = ((self.height as f32 * scale).round() as u32).max(1);
-        let mut pm = Pixmap::new(w, h).expect("invalid canvas size");
+    /// Render with a scale factor into an existing `Pixmap` buffer (reuses allocation).
+    pub fn render_scaled_into(&self, frame: i64, props: &Arc<HashMap<String, String>>, scale: f32, pm: &mut Pixmap) {
         let bg = self.background;
         pm.fill(tiny_skia::Color::from_rgba8(bg.r, bg.g, bg.b, bg.a));
         let ctx = self.ctx(frame, props);
         let node = (self.component)(&ctx);
-        draw(&node, &mut pm, Transform::from_scale(scale, scale), 1.0, &ctx);
+        draw(&node, pm, Transform::from_scale(scale, scale), 1.0, &ctx);
+    }
+
+    /// Render with a scale factor (e.g. 0.5 for a faster preview).
+    pub fn render_scaled(&self, frame: i64, props: &Arc<HashMap<String, String>>, scale: f32) -> Pixmap {
+        let (w, h) = self.output_size(scale);
+        let mut pm = Pixmap::new(w, h).expect("invalid canvas size");
+        self.render_scaled_into(frame, props, scale, &mut pm);
         pm
     }
 
@@ -296,11 +320,21 @@ impl Composition {
 
     /// Save one frame as a PNG.
     pub fn render_still(&self, frame: i64, props: &HashMap<String, String>, out: &Path) -> Result<(), String> {
+        self.render_still_with(frame, props, false, out)
+    }
+
+    /// Save one frame as a PNG, optionally overlaying platform safe-zone guides.
+    pub fn render_still_with(&self, frame: i64, props: &HashMap<String, String>, safe_zones: bool, out: &Path) -> Result<(), String> {
         let (c, p) = self.resolve(props)?;
         if frame < 0 || frame >= c.duration {
             return Err(format!("frame {frame} is outside the duration ({} frames)", c.duration));
         }
-        c.render_with(frame, &p).save_png(out).map_err(|e| e.to_string())
+        let mut pm = c.render_with(frame, &p);
+        if safe_zones {
+            let ctx = c.ctx(frame, &p);
+            draw(&crate::node::safe_zone_overlay(&ctx), &mut pm, Transform::identity(), 1.0, &ctx);
+        }
+        pm.save_png(out).map_err(|e| e.to_string())
     }
 
     /// Render a grid contact sheet of `frames` into a single PNG for fast visual QC.
@@ -311,6 +345,20 @@ impl Composition {
         cols: u32,
         scale: f32,
         props: &HashMap<String, String>,
+        out: &Path,
+    ) -> Result<(u32, u32), String> {
+        self.render_contact_sheet_with(frames, cols, scale, props, false, true, out)
+    }
+
+    /// Render a grid contact sheet with optional safe-zone guides and frame/timestamp badges.
+    pub fn render_contact_sheet_with(
+        &self,
+        frames: &[i64],
+        cols: u32,
+        scale: f32,
+        props: &HashMap<String, String>,
+        safe_zones: bool,
+        labels: bool,
         out: &Path,
     ) -> Result<(u32, u32), String> {
         let (c, p) = self.resolve(props)?;
@@ -327,7 +375,29 @@ impl Composition {
         }
         let cols = cols.max(1).min(frames.len() as u32);
         let rows = (frames.len() as u32).div_ceil(cols);
-        let rendered: Vec<Pixmap> = frames.par_iter().map(|&f| c.render_scaled(f, &p, scale)).collect();
+        let label_font = if labels { crate::font::Font::system_sans(true).ok() } else { None };
+        let rendered: Vec<Pixmap> = frames
+            .par_iter()
+            .map(|&f| {
+                let mut pm = c.render_scaled(f, &p, scale);
+                let ctx = c.ctx(f, &p);
+                if safe_zones {
+                    draw(&crate::node::safe_zone_overlay(&ctx), &mut pm, Transform::from_scale(scale, scale), 1.0, &ctx);
+                }
+                if let Some(font) = &label_font {
+                    let badge_h = (pm.height() as f32 * 0.085).clamp(16.0, 28.0);
+                    let font_sz = (badge_h * 0.62).clamp(10.0, 18.0);
+                    let txt = format!("f={f} · {:.1}s", f as f32 / c.fps);
+                    let tw = font.measure(&txt, font_sz, 0.0);
+                    let badge = crate::node::group([
+                        crate::node::rect(6.0, 6.0, tw + 14.0, badge_h).radius(4.0).fill(Color::rgba(2, 6, 23, 200)),
+                        crate::node::text(txt, font).size(font_sz).at(13.0, 6.0 + (badge_h - font_sz) * 0.4).fill(Color::WHITE),
+                    ]);
+                    draw(&badge, &mut pm, Transform::identity(), 1.0, &ctx);
+                }
+                pm
+            })
+            .collect();
         let cw = rendered[0].width();
         let ch = rendered[0].height();
         let gap = 2u32;
@@ -391,7 +461,7 @@ impl Composition {
         if codec.has_audio() && (audio_only || !tracks.is_empty()) {
             // Mix with the composition's original timing (fades and volume_fn stay intact), then cut
             // the mix to the rendered range — identical to a slice of the full render.
-            let (inputs, filter, temps) = audio::ffmpeg_args(&tracks, self.fps, self.duration, audio_only, start as f32 / self.fps);
+            let (inputs, filter, temps) = audio::ffmpeg_args(&tracks, self.fps, self.duration, audio_only, start as f32 / self.fps, opts.loudnorm);
             temp_files = temps;
             if let Some(filter) = filter {
                 args.extend(inputs);
@@ -478,24 +548,36 @@ impl Composition {
     }
 
     /// Render in parallel per chunk while overlapping ffmpeg stdin writes on a dedicated
-    /// writer thread (bounded channel keeps memory low and avoids stop-and-wait stalls).
+    /// writer thread. Recycles `Pixmap` batches through a bounded pool to avoid allocating
+    /// ~8 MB per frame on long videos.
     fn pipe_frames(&self, child: &mut std::process::Child, opts: &RenderOptions, props: &Arc<HashMap<String, String>>, frames: &[i64], transparent: bool) -> Result<(), String> {
         let mut stdin = child.stdin.take().ok_or("ffmpeg stdin is not available")?;
         let pool = self.pool(opts)?;
         let chunk = pool.current_num_threads().clamp(4, 16);
+        let (w, h) = self.output_size(opts.scale);
         let t0 = Instant::now();
         let total = frames.len() as i64;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Pixmap>>(2);
+        const RING: usize = 3;
+        let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<(Vec<Pixmap>, usize)>(RING);
+        let (tx_empty, rx_empty) = std::sync::mpsc::sync_channel::<Vec<Pixmap>>(RING);
+        for _ in 0..RING {
+            let mut batch = Vec::with_capacity(chunk);
+            for _ in 0..chunk {
+                batch.push(Pixmap::new(w, h).ok_or("invalid canvas size")?);
+            }
+            let _ = tx_empty.send(batch);
+        }
 
         std::thread::scope(|s| {
             let writer = s.spawn(move || -> Result<(), String> {
                 let mut done = 0i64;
-                while let Ok(batch) = rx.recv() {
-                    for pm in &batch {
+                while let Ok((batch, count)) = rx_full.recv() {
+                    for pm in &batch[..count] {
                         stdin.write_all(pm.data()).map_err(|e| format!("ffmpeg stopped: {e}"))?;
                     }
-                    done += batch.len() as i64;
+                    done += count as i64;
                     self.progress(opts, done, total, t0);
+                    let _ = tx_empty.send(batch);
                 }
                 drop(stdin);
                 Ok(())
@@ -507,22 +589,21 @@ impl Composition {
                     prod_err = Some(e);
                     break;
                 }
-                let rendered: Vec<Pixmap> = pool.install(|| {
-                    part.par_iter()
-                        .map(|&i| {
-                            let mut pm = self.render_scaled(i, props, opts.scale);
-                            if transparent {
-                                demultiply(&mut pm);
-                            }
-                            pm
-                        })
-                        .collect()
+                let Ok(mut batch) = rx_empty.recv() else { break };
+                let count = part.len();
+                pool.install(|| {
+                    batch[..count].par_iter_mut().zip(part.par_iter()).for_each(|(pm, &i)| {
+                        self.render_scaled_into(i, props, opts.scale, pm);
+                        if transparent {
+                            demultiply(pm);
+                        }
+                    });
                 });
-                if tx.send(rendered).is_err() {
+                if tx_full.send((batch, count)).is_err() {
                     break;
                 }
             }
-            drop(tx);
+            drop(tx_full);
             let write_res = writer.join().map_err(|_| "ffmpeg writer thread panicked".to_string())?;
             if let Some(e) = prod_err {
                 return Err(e);
@@ -746,6 +827,11 @@ impl Codec {
                         set(&mut v, "-crf", Some(c.to_string()));
                     }
                 }
+                if let Some(p) = &o.preset {
+                    if v.iter().any(|a| a == "-preset") {
+                        set(&mut v, "-preset", Some(p.clone()));
+                    }
+                }
                 if let Some(b) = &o.bitrate {
                     if !matches!(self, Codec::Gif | Codec::ProRes | Codec::ProRes4444) {
                         set(&mut v, "-crf", None);
@@ -842,6 +928,10 @@ pub struct RenderOptions {
     pub encoder: Option<String>,
     /// Use a hardware encoder when one works on this machine (falls back to software).
     pub hardware: bool,
+    /// Software encoder preset for H.264/H.265 (e.g. `"veryfast"`, `"fast"`, `"medium"`, `"slow"`).
+    pub preset: Option<String>,
+    /// Target integrated loudness in LUFS for EBU R128 audio normalization (e.g. `-14.0`).
+    pub loudnorm: Option<f32>,
 }
 
 impl std::fmt::Debug for RenderOptions {
@@ -864,6 +954,8 @@ impl std::fmt::Debug for RenderOptions {
             .field("every_nth_frame", &self.every_nth_frame)
             .field("encoder", &self.encoder)
             .field("hardware", &self.hardware)
+            .field("preset", &self.preset)
+            .field("loudnorm", &self.loudnorm)
             .finish()
     }
 }
@@ -888,6 +980,8 @@ impl RenderOptions {
             every_nth_frame: 1,
             encoder: None,
             hardware: false,
+            preset: None,
+            loudnorm: None,
         }
     }
 
@@ -982,18 +1076,18 @@ Usage:
   <bin> validate [id] [--props-file p.json] [--prop k=v]... [--json]
                                    validate props, metadata, and dry-build boundary frames
   <bin> sheet <id> [output.png] [--count 9] [--cols 3] [--scale 0.35] [--frames A-B]
-              [--props-file p.json] [--prop k=v]... [--json]
+              [--safe-zones] [--props-file p.json] [--prop k=v]... [--json]
                                    render a contact sheet PNG of sampled frames for quick visual QC
   <bin> render <id> [output] [--codec C] [--frames A-B] [--props-file p.json] [--prop k=v]...
                [--concurrency N] [--json]
-         quality: --crf N · --bitrate 8M · --scale 2 · --muted · --every-nth-frame N
-                  --encoder h264_nvenc · --hw (use a working hardware encoder, else software)
+         quality: --crf N · --preset fast · --bitrate 8M · --scale 2 · --muted · --loudnorm -14
+                  --every-nth-frame N · --encoder h264_nvenc · --hw (hardware encoder fallback)
          shard  : --shard I/N renders part I of N (video only) — for several machines, then `merge`
          output: .mp4 .mkv (H.264) · .mov (ProRes; 4444+alpha if the background is transparent) · .webm (VP9)
                  .gif · folder/ or x-%05d.png (PNG sequence) · .mp3 .m4a .wav (audio only)
          codec : h264 h265 prores prores4444 vp8 vp9 gif png mp3 aac wav
          PNG   : audio is written to <folder>/audio.wav (disable with --no-audio)
-  <bin> still  <id> [output.png] [--frame N] [--props-file p.json] [--prop k=v]... [--json]
+  <bin> still  <id> [output.png] [--frame N] [--safe-zones] [--props-file p.json] [--prop k=v]... [--json]
   <bin> all    [folder]            render all compositions to a folder (default: out/)
   <bin> merge  <id> <output> <part>... [--props-file p.json] [--prop k=v]...
                                    join shard renders (in order) and add the composition's audio
@@ -1052,6 +1146,7 @@ impl Project {
         let mut sheet_count = 9usize;
         let mut sheet_cols = 3u32;
         let mut scale_explicit = false;
+        let mut safe_zones = false;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
@@ -1079,6 +1174,9 @@ impl Project {
                     codec = Some(Codec::from_name(&c).ok_or_else(|| format!("unknown codec: {c}"))?);
                 }
                 "--crf" => quality.crf = Some(val(a)?.parse().map_err(|_| "--crf must be a number 0-63")?),
+                "--preset" => quality.preset = Some(val(a)?),
+                "--loudnorm" => quality.loudnorm = Some(val(a)?.parse().map_err(|_| "--loudnorm must be a LUFS number, e.g. -14")?),
+                "--safe-zones" => safe_zones = true,
                 "--bitrate" => quality.bitrate = Some(val(a)?),
                 "--scale" => {
                     quality.scale = val(a)?.parse().map_err(|_| "--scale is not a number")?;
@@ -1284,7 +1382,7 @@ impl Project {
                 };
                 let scale = if scale_explicit { quality.scale } else { 0.35 };
                 let t0 = Instant::now();
-                let (sw, sh) = c.render_contact_sheet(&sample_frames, sheet_cols, scale, &props, Path::new(&out))?;
+                let (sw, sh) = c.render_contact_sheet_with(&sample_frames, sheet_cols, scale, &props, safe_zones, true, Path::new(&out))?;
                 if json_out {
                     let obj = serde_json::json!({
                         "ok": true,
@@ -1348,7 +1446,7 @@ impl Project {
                 let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}-{frame}.png", c.id));
                 ensure_parent(&out)?;
                 let resolved = c.resolve(&props)?.0;
-                c.render_still(frame, &props, Path::new(&out))?;
+                c.render_still_with(frame, &props, safe_zones, Path::new(&out))?;
                 if json_out {
                     let obj = serde_json::json!({
                         "ok": true,

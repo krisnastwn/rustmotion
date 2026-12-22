@@ -32,7 +32,7 @@ const MAX_SAMPLES: i64 = 3000;
 fn walk(node: &Node, ctx: &Ctx, offset: i64, end: i64, depth: usize, out: &mut Vec<SequenceInfo>) {
     match node {
         Node::Group { children, .. } => children.iter().for_each(|c| walk(c, ctx, offset, end, depth, out)),
-        Node::Effect { child, .. } => walk(child, ctx, offset, end, depth, out),
+        Node::Effect { child, .. } | Node::Cached { child, .. } => walk(child, ctx, offset, end, depth, out),
         Node::MotionBlur { component, .. } => walk(&component(ctx), ctx, offset, end, depth, out),
         Node::Mask { child, mask, .. } => {
             walk(child, ctx, offset, end, depth, out);
@@ -73,7 +73,7 @@ struct VideoSeen {
 fn walk_videos(node: &Node, ctx: &Ctx, out: &mut Vec<VideoSeen>) {
     match node {
         Node::Group { children, .. } => children.iter().for_each(|c| walk_videos(c, ctx, out)),
-        Node::Effect { child, .. } => walk_videos(child, ctx, out),
+        Node::Effect { child, .. } | Node::Cached { child, .. } => walk_videos(child, ctx, out),
         Node::Mask { child, .. } => walk_videos(child, ctx, out),
         Node::MotionBlur { component, .. } => walk_videos(&component(ctx), ctx, out),
         Node::Sequence { from, duration, component, .. } => {

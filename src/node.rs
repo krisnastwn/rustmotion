@@ -223,6 +223,9 @@ pub enum Node {
     /// Render `component` several times across the shutter interval and average the
     /// result (like `<CameraMotionBlur>`).
     MotionBlur { component: Component, samples: u32, shutter: f32 },
+    /// Rasterise `child` once into an offscreen `Pixmap` keyed by `key` and reuse it
+    /// on subsequent frames with matching transform & opacity (great for static overlays/vignettes).
+    Cached { key: Arc<str>, child: Box<Node> },
 }
 
 // ----------------------------------------------------------------------------
@@ -300,6 +303,106 @@ pub fn rich_text(spans: impl IntoIterator<Item = Span>, font: &Font) -> Node {
 
 pub fn image(pixmap: &Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) -> Node {
     Node::Image { pixmap: pixmap.clone(), x, y, w, h }
+}
+
+/// Draw `pixmap` filling the box `(x, y, w, h)` while preserving aspect ratio (like CSS `object-fit: cover`),
+/// cropping any overflow cleanly to the box.
+pub fn image_cover(pixmap: &Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) -> Node {
+    let (iw, ih) = (pixmap.width().max(1) as f32, pixmap.height().max(1) as f32);
+    let scale = (w / iw).max(h / ih);
+    let (dw, dh) = (iw * scale, ih * scale);
+    let dx = x + (w - dw) * 0.5;
+    let dy = y + (h - dh) * 0.5;
+    let node = image(pixmap, dx, dy, dw, dh);
+    if (dw - w).abs() < 0.5 && (dh - h).abs() < 0.5 {
+        node
+    } else {
+        node.clip_rect(x, y, w, h, 0.0)
+    }
+}
+
+/// Draw `pixmap` inside `(x, y, w, h)` while preserving aspect ratio (like CSS `object-fit: contain`),
+/// centered with letterboxing/pillarboxing if aspect ratios differ.
+pub fn image_contain(pixmap: &Arc<Pixmap>, x: f32, y: f32, w: f32, h: f32) -> Node {
+    let (iw, ih) = (pixmap.width().max(1) as f32, pixmap.height().max(1) as f32);
+    let scale = (w / iw).min(h / ih);
+    let (dw, dh) = (iw * scale, ih * scale);
+    image(pixmap, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh)
+}
+
+/// Stack children vertically starting at `(x, y)` with `gap` pixels between each item's bounding box.
+pub fn vstack(x: f32, y: f32, gap: f32, ctx: &Ctx, children: impl IntoIterator<Item = Node>) -> Node {
+    let mut out = Vec::new();
+    let mut cursor_y = y;
+    for child in children {
+        if let Some(b) = crate::render::bounds(&child, Transform::identity(), ctx) {
+            out.push(child.translate(x - b.left(), cursor_y - b.top()));
+            cursor_y += b.height() + gap;
+        } else {
+            out.push(child);
+        }
+    }
+    group(out)
+}
+
+/// Stack children horizontally starting at `(x, y)` with `gap` pixels between each item's bounding box.
+pub fn hstack(x: f32, y: f32, gap: f32, ctx: &Ctx, children: impl IntoIterator<Item = Node>) -> Node {
+    let mut out = Vec::new();
+    let mut cursor_x = x;
+    for child in children {
+        if let Some(b) = crate::render::bounds(&child, Transform::identity(), ctx) {
+            out.push(child.translate(cursor_x - b.left(), y - b.top()));
+            cursor_x += b.width() + gap;
+        } else {
+            out.push(child);
+        }
+    }
+    group(out)
+}
+
+/// Center `node` inside the box `(x, y, w, h)` using its measured bounding box.
+pub fn center_in(node: Node, x: f32, y: f32, w: f32, h: f32, ctx: &Ctx) -> Node {
+    if let Some(b) = crate::render::bounds(&node, Transform::identity(), ctx) {
+        let dx = x + (w - b.width()) * 0.5 - b.left();
+        let dy = y + (h - b.height()) * 0.5 - b.top();
+        node.translate(dx, dy)
+    } else {
+        node
+    }
+}
+
+/// Translucent platform safe-zone overlay for visual QC (`--safe-zones`).
+/// Shows Shorts/Reels/TikTok UI danger zones for vertical frames, or 5% title-safe
+/// + YouTube end-screen card zones for landscape frames.
+pub fn safe_zone_overlay(ctx: &Ctx) -> Node {
+    let (w, h) = (ctx.width as f32, ctx.height as f32);
+    let danger = Color::rgba(239, 68, 68, 70);
+    let guide = Color::rgba(34, 197, 94, 170);
+    if h > w {
+        // Vertical 9:16 (Shorts / Reels / TikTok)
+        let top_h = h * 0.12;
+        let bot_h = h * 0.18;
+        let right_w = w * 0.15;
+        let right_y = h * 0.44;
+        let right_h = h - bot_h - right_y;
+        group([
+            rect(0.0, 0.0, w, top_h).fill(danger),
+            rect(0.0, h - bot_h, w, bot_h).fill(danger),
+            rect(w - right_w, right_y, right_w, right_h).fill(danger),
+            rect(w * 0.05, top_h, w * 0.80, h - top_h - bot_h).no_fill().stroke(guide, 2.0),
+        ])
+    } else {
+        // Landscape 16:9 (YouTube title-safe + end-screen zones)
+        let mx = w * 0.05;
+        let my = h * 0.05;
+        let card_w = w * 0.28;
+        let card_h = h * 0.28;
+        group([
+            rect(mx, my, w - 2.0 * mx, h - 2.0 * my).no_fill().stroke(guide, 2.0),
+            rect(mx, h - my - card_h, card_w, card_h).fill(danger),
+            rect(w - mx - card_w, h - my - card_h, card_w, card_h).fill(danger),
+        ])
+    }
 }
 
 /// Video layer at (x, y) with size (w, h). The frame follows `ctx.frame`
@@ -755,6 +858,12 @@ impl Node {
     /// Glow (a shadow with no offset).
     pub fn glow(self, color: Color, blur: f32) -> Node {
         self.shadow(color, blur, 0.0, 0.0)
+    }
+
+    /// Cache this subtree's rasterised pixels under `key` so static elements (vignettes,
+    /// watermarks, static cards) are rendered once and blitted on subsequent frames.
+    pub fn cached(self, key: impl Into<Arc<str>>) -> Node {
+        Node::Cached { key: key.into(), child: Box::new(self) }
     }
 
     // --- transform & opacity (applied in call order) ---

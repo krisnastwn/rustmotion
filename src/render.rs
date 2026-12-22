@@ -1,9 +1,28 @@
 //! Rasterising the node tree into a `Pixmap` with tiny-skia.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use tiny_skia::{
     FillRule, GradientStop, LineCap, LineJoin, LinearGradient, PathBuilder, Pixmap, PixmapPaint,
     Point, RadialGradient, Rect, Shader, SpreadMode, Stroke, Transform,
 };
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct NodeCacheKey {
+    key: Arc<str>,
+    w: u32,
+    h: u32,
+    l: i32,
+    t: i32,
+    ts: [u32; 6],
+    opacity: u32,
+}
+
+fn node_layer_cache() -> &'static Mutex<HashMap<NodeCacheKey, Arc<Pixmap>>> {
+    static CACHE: OnceLock<Mutex<HashMap<NodeCacheKey, Arc<Pixmap>>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
 
 use crate::effects::{
     apply_color_matrix, blit_alpha_tinted_scaled, blit_bilinear_scaled, blur_exact, div255,
@@ -163,27 +182,28 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             }
         }
         Node::Text(t) => {
-            let layout = t.font.layout_text(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
+            let layout = t.font.layout_text_cached(&visible_text(t), t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
+            let tts = ts.pre_translate(t.x, t.y);
             if let (Some(path), Some((paint, width))) = (&layout.path, &t.stroke) {
                 if let Some(p) = sk_paint(paint, opacity) {
                     let st = Stroke { width: *width, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
-                    pm.stroke_path(path, &p, &st, ts, None);
+                    pm.stroke_path(path, &p, &st, tts, None);
                 }
             }
             if let Some(path) = &layout.path {
                 if let Some(p) = sk_paint(&t.paint, opacity) {
-                    pm.fill_path(path, &p, FillRule::Winding, ts, None);
+                    pm.fill_path(path, &p, FillRule::Winding, tts, None);
                 }
             }
             for (path, c) in &layout.layers {
                 if let Some(p) = sk_paint(&Paint::Solid(*c), opacity) {
-                    pm.fill_path(path, &p, FillRule::Winding, ts, None);
+                    pm.fill_path(path, &p, FillRule::Winding, tts, None);
                 }
             }
             for img in &layout.images {
                 let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
                 let (sx, sy) = (img.w / img.pixmap.width() as f32, img.h / img.pixmap.height() as f32);
-                pm.draw_pixmap(0, 0, img.pixmap.as_ref().as_ref(), &paint, ts.pre_translate(img.x, img.y).pre_scale(sx, sy), None);
+                pm.draw_pixmap(0, 0, img.pixmap.as_ref().as_ref(), &paint, tts.pre_translate(img.x, img.y).pre_scale(sx, sy), None);
             }
         }
         Node::Image { pixmap, x, y, w, h } => {
@@ -367,6 +387,42 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             let paint = PixmapPaint { opacity, ..Default::default() };
             pm.draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
         }
+        Node::Cached { key, child } => {
+            let Some(b) = bounds(child, ts, ctx) else { return };
+            let l = b.left().floor().max(0.0);
+            let t = b.top().floor().max(0.0);
+            let r = b.right().ceil().min(pm.width() as f32);
+            let bt = b.bottom().ceil().min(pm.height() as f32);
+            if r <= l || bt <= t {
+                return;
+            }
+            let (w, h) = ((r - l) as u32, (bt - t) as u32);
+            let ckey = NodeCacheKey {
+                key: key.clone(),
+                w,
+                h,
+                l: l as i32,
+                t: t as i32,
+                ts: [ts.sx.to_bits(), ts.kx.to_bits(), ts.ky.to_bits(), ts.sy.to_bits(), ts.tx.to_bits(), ts.ty.to_bits()],
+                opacity: opacity.to_bits(),
+            };
+            if let Ok(c) = node_layer_cache().lock() {
+                if let Some(hit) = c.get(&ckey) {
+                    pm.draw_pixmap(l as i32, t as i32, hit.as_ref().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                    return;
+                }
+            }
+            let Some(mut layer) = Pixmap::new(w, h) else { return };
+            draw(child, &mut layer, Transform::from_translate(-l, -t).pre_concat(ts), opacity, ctx);
+            let arc = Arc::new(layer);
+            if let Ok(mut c) = node_layer_cache().lock() {
+                if c.len() >= 128 {
+                    c.clear();
+                }
+                c.insert(ckey, arc.clone());
+            }
+            pm.draw_pixmap(l as i32, t as i32, arc.as_ref().as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
     }
 }
 
@@ -548,11 +604,11 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
             Some(outset(b, stroke.as_ref().map_or(0.0, |s| s.1 / 2.0 * k) + 1.0))
         }
         Node::Text(t) => {
-            let layout = t.font.layout_text(&visible_text(t), t.x, t.y, t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
+            let layout = t.font.layout_text_cached(&visible_text(t), t.size, t.align, t.line_height, t.letter_spacing, t.max_width);
             let b = layout.bounds()?;
             let k = (ts.sx * ts.sy - ts.kx * ts.ky).abs().sqrt();
             let sw = t.stroke.as_ref().map_or(0.0, |s| s.1 / 2.0 * k);
-            rect_bounds(b.x(), b.y(), b.width(), b.height(), ts).map(|b| outset(b, 1.0 + sw))
+            rect_bounds(b.x() + t.x, b.y() + t.y, b.width(), b.height(), ts).map(|b| outset(b, 1.0 + sw))
         }
         Node::RichText(r) => rich_layout(r).iter().filter_map(|n| bounds(n, ts, ctx)).reduce(union),
         Node::Image { x, y, w, h, .. } | Node::Svg { x, y, w, h, .. } => rect_bounds(*x, *y, *w, *h, ts),
@@ -601,6 +657,7 @@ pub fn bounds(node: &Node, ts: Transform, ctx: &Ctx) -> Option<Rect> {
                 (a, b) => a.or(b),
             }
         }
+        Node::Cached { child, .. } => bounds(child, ts, ctx),
     }
 }
 
@@ -612,7 +669,7 @@ fn leaf_count(children: &[Node], cap: usize) -> usize {
             Node::Empty => 0,
             Node::Group { children, .. } => leaf_count(children, cap),
             Node::Shape { fill: Some(_), stroke: Some(_), .. } => 2,
-            Node::Effect { .. } | Node::Sequence { .. } | Node::Mask { .. } | Node::Time { .. } | Node::MotionBlur { .. } => 2,
+            Node::Effect { .. } | Node::Sequence { .. } | Node::Mask { .. } | Node::Time { .. } | Node::MotionBlur { .. } | Node::Cached { .. } => 2,
             _ => 1,
         };
         if n >= cap {

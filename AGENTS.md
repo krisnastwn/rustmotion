@@ -22,11 +22,20 @@ cargo run --release -- validate MyVideo --props-file props.json --json
 # 3. Inspect resolved duration, sequences, and audio tracks
 cargo run --release -- inspect MyVideo --props-file props.json --json
 
-# 4. Visual self-QC: render 9 evenly-spaced frames into ONE contact sheet PNG
-cargo run --release -- sheet MyVideo out/qc-sheet.png --count 9 --cols 3 --scale 0.35 --props-file props.json --json
+# 4. Visual self-QC: render 9 evenly-spaced labeled frames into ONE contact sheet PNG
+cargo run --release -- sheet MyVideo out/qc-sheet.png --count 9 --cols 3 --scale 0.35 --safe-zones --props-file props.json --json
 
-# 5. Final render (use --hw for hardware encoding on macOS VideoToolbox / NVENC / QSV)
-cargo run --release -- render MyVideo out/final.mp4 --hw --crf 20 --props-file props.json --json
+# 5. Final render (hardware encode + YouTube -14 LUFS loudness normalization)
+cargo run --release -- render MyVideo out/final.mp4 --hw --crf 20 --preset fast --loudnorm -14 --props-file props.json --json
+```
+
+### Zero-Compile Declarative JSON Mode (`rustmotion` binary)
+For fast iteration without compiling Rust per video, install/build the standalone `rustmotion` binary and drive it with a `scene.json` file (scenes, Ken Burns, transitions, audio tracks, Whisper/SRT captions):
+
+```bash
+rustmotion validate-spec scene.json --json
+rustmotion sheet-spec    scene.json qc.png --count 9 --cols 3 --safe-zones --json
+rustmotion render-spec   scene.json out.mp4 --hw --crf 20 --loudnorm -14 --json
 ```
 
 ### Why these flags matter for agents
@@ -38,13 +47,17 @@ cargo run --release -- render MyVideo out/final.mp4 --hw --crf 20 --props-file p
 ## 3. Core API Cheatsheet (`use rustmotion::prelude::*;`)
 
 ### Layout & Primitives
+- Canvas presets: `Composition::hd_1080p(...)`, `Composition::shorts_1080x1920(...)`, `Composition::uhd_4k(...)`, `Composition::square_1080(...)`.
 - `group([node1, node2, ...])` — stack children back-to-front (painter's order).
+- `vstack(x, y, gap, ctx, [...])`, `hstack(x, y, gap, ctx, [...])`, `center_in(node, x, y, w, h, ctx)` — bounds-based auto-layout helpers.
 - `fill_frame(ctx, color_or_paint)` — full-canvas background rectangle.
 - `rect(x, y, w, h).radius(r).fill(paint).stroke(paint, width)`
 - `circle(cx, cy, r)`, `ellipse(cx, cy, rx, ry)`, `line(x1, y1, x2, y2)`, `polygon(&pts)`, `svg_path(d)`
-- `image(&pixmap, x, y, w, h)` — raster image (`Arc<Pixmap>` from `load_image(path)`).
+- `image(&pixmap, x, y, w, h)`, `image_cover(&pixmap, x, y, w, h)`, `image_contain(&pixmap, x, y, w, h)`.
 - `video(&clip, x, y, w, h).start_from(f).playback_rate(r).looped().muted()`
 - `svg(&svg_doc, x, y, w, h)`, `gif(&gif_doc, ctx, x, y, w, h)`, `lottie(&lottie_doc, ctx, x, y, w, h)`
+- `.cached("static-key")` — rasterize static overlays (vignette, lower-third, watermark) once and reuse across frames.
+- `safe_zone_overlay(ctx)` — translucent Shorts 9:16 or YouTube 16:9 safe-zone QC guide (or pass `--safe-zones` to `sheet`/`still`).
 
 ### Explainer & Shorts Fast-Path Helpers
 - `ken_burns(&pixmap, ctx, start_scale, end_scale, pan_x, pan_y)` — full-frame Ken Burns zoom + pan (hits the fast integer bilinear blitter).

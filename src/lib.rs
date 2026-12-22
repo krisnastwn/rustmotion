@@ -39,6 +39,7 @@ pub mod project;
 pub mod random;
 pub mod render;
 pub mod shapes;
+pub mod spec;
 pub mod studio;
 pub mod three;
 pub mod timeline;
