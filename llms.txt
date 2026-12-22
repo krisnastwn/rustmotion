@@ -1,0 +1,19 @@
+# rustmotion
+
+> Programmatic video rendering engine in Rust (inspired by Remotion). Renders frames in parallel with tiny-skia + rayon and encodes via ffmpeg — no browser/Chromium required.
+
+## Agent Entry Points
+- [AGENTS.md](AGENTS.md): Concise guide for AI agents (mental model, `--json` / `--props-file` / `inspect` / `validate` / `sheet` CLI workflow, API cheatsheet, performance rules).
+- [README.md](README.md): Full feature overview, Remotion mapping table, output formats, Studio, audio, captions, transitions, 3D, and WASM player.
+- [template/src/main.rs](template/src/main.rs): Minimal starter project template.
+- [examples/showcase.rs](examples/showcase.rs): End-to-end examples covering shapes, captions, emoji, video/audio layers, blur/shadow, and transitions.
+
+## Core Source Modules
+- [src/lib.rs](src/lib.rs): `Ctx`, `prelude::*` exports.
+- [src/node.rs](src/node.rs): Scene tree (`Node`), shapes, text, `ken_burns`, `vignette`, `Series`, modifiers.
+- [src/project.rs](src/project.rs): `Project`, `Composition`, `RenderOptions`, CLI (`list`, `inspect`, `validate`, `sheet`, `render`, `still`, `merge`, `studio`).
+- [src/anim.rs](src/anim.rs): `interpolate`, `interpolate_clamped`, `Easing`, `spring`, `SpringConfig`.
+- [src/captions.rs](src/captions.rs): SRT/VTT/Whisper JSON loader, `tiktok_pages`, `captions_at`, `subtitle_at`.
+- [src/audio.rs](src/audio.rs): Multi-track `Audio` mixing, fades, trimming, `volume_fn`, `playback_rate`, `pitch`.
+- [src/effects.rs](src/effects.rs): Fast bilinear scaling, 1-channel alpha shadow, Gaussian blur, `ColorMatrix`, `Rotate3d`.
+- [src/transitions.rs](src/transitions.rs): `TransitionSeries` and `Presentation` presets.

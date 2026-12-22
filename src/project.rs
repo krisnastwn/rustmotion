@@ -303,6 +303,50 @@ impl Composition {
         c.render_with(frame, &p).save_png(out).map_err(|e| e.to_string())
     }
 
+    /// Render a grid contact sheet of `frames` into a single PNG for fast visual QC.
+    /// Returns `(sheet_width, sheet_height)`.
+    pub fn render_contact_sheet(
+        &self,
+        frames: &[i64],
+        cols: u32,
+        scale: f32,
+        props: &HashMap<String, String>,
+        out: &Path,
+    ) -> Result<(u32, u32), String> {
+        let (c, p) = self.resolve(props)?;
+        if frames.is_empty() {
+            return Err("contact sheet requires at least 1 frame".into());
+        }
+        if !(scale > 0.0 && scale.is_finite()) {
+            return Err(format!("scale must be > 0 (got {scale})"));
+        }
+        for &f in frames {
+            if f < 0 || f >= c.duration {
+                return Err(format!("frame {f} is outside the duration ({} frames)", c.duration));
+            }
+        }
+        let cols = cols.max(1).min(frames.len() as u32);
+        let rows = (frames.len() as u32).div_ceil(cols);
+        let rendered: Vec<Pixmap> = frames.par_iter().map(|&f| c.render_scaled(f, &p, scale)).collect();
+        let cw = rendered[0].width();
+        let ch = rendered[0].height();
+        let gap = 2u32;
+        let sw = cols * cw + (cols.saturating_sub(1)) * gap;
+        let sh = rows * ch + (rows.saturating_sub(1)) * gap;
+        let mut sheet = Pixmap::new(sw, sh).ok_or("invalid contact sheet dimensions")?;
+        sheet.fill(tiny_skia::Color::from_rgba8(15, 23, 42, 255));
+        let paint = tiny_skia::PixmapPaint::default();
+        for (idx, pm) in rendered.iter().enumerate() {
+            let col = (idx as u32) % cols;
+            let row = (idx as u32) / cols;
+            let x = (col * (cw + gap)) as i32;
+            let y = (row * (ch + gap)) as i32;
+            sheet.draw_pixmap(x, y, pm.as_ref(), &paint, Transform::identity(), None);
+        }
+        sheet.save_png(out).map_err(|e| e.to_string())?;
+        Ok((sw, sh))
+    }
+
     /// Render a frame range to a file: video (mp4/mov/mkv/webm/gif), PNG sequence, or audio only.
     /// The format is guessed from the output extension, or chosen with `opts.codec`.
     pub fn render_video(&self, opts: &RenderOptions) -> Result<(), String> {
@@ -932,8 +976,16 @@ pub struct Project {
 
 const USAGE: &str = "\
 Usage:
-  <bin> list
-  <bin> render <id> [output] [--codec C] [--frames A-B] [--prop k=v]... [--concurrency N]
+  <bin> list [--json]
+  <bin> inspect <id> [--props-file p.json] [--prop k=v]... [--json]
+                                   show resolved metadata, props schema, sequences, and audio tracks
+  <bin> validate [id] [--props-file p.json] [--prop k=v]... [--json]
+                                   validate props, metadata, and dry-build boundary frames
+  <bin> sheet <id> [output.png] [--count 9] [--cols 3] [--scale 0.35] [--frames A-B]
+              [--props-file p.json] [--prop k=v]... [--json]
+                                   render a contact sheet PNG of sampled frames for quick visual QC
+  <bin> render <id> [output] [--codec C] [--frames A-B] [--props-file p.json] [--prop k=v]...
+               [--concurrency N] [--json]
          quality: --crf N · --bitrate 8M · --scale 2 · --muted · --every-nth-frame N
                   --encoder h264_nvenc · --hw (use a working hardware encoder, else software)
          shard  : --shard I/N renders part I of N (video only) — for several machines, then `merge`
@@ -941,9 +993,9 @@ Usage:
                  .gif · folder/ or x-%05d.png (PNG sequence) · .mp3 .m4a .wav (audio only)
          codec : h264 h265 prores prores4444 vp8 vp9 gif png mp3 aac wav
          PNG   : audio is written to <folder>/audio.wav (disable with --no-audio)
-  <bin> still  <id> [output.png] [--frame N] [--prop k=v]...
+  <bin> still  <id> [output.png] [--frame N] [--props-file p.json] [--prop k=v]... [--json]
   <bin> all    [folder]            render all compositions to a folder (default: out/)
-  <bin> merge  <id> <output> <part>... [--prop k=v]...
+  <bin> merge  <id> <output> <part>... [--props-file p.json] [--prop k=v]...
                                    join shard renders (in order) and add the composition's audio
   <bin> studio [--port 3000] [--no-watch] [--build \"cargo build ...\"]
                                    interactive browser preview (automatic hot reload)";
@@ -984,7 +1036,8 @@ impl Project {
 
     pub fn run_with(&self, args: &[String]) -> Result<(), String> {
         let mut positional = Vec::new();
-        let mut props = HashMap::new();
+        let mut file_props = HashMap::new();
+        let mut cli_props = HashMap::new();
         let mut frames = None;
         let mut frame = 0i64;
         let mut concurrency = None;
@@ -995,14 +1048,22 @@ impl Project {
         let mut build_cmd: Option<String> = None;
         let mut quality = RenderOptions::new("");
         let mut shard: Option<(usize, usize)> = None;
+        let mut json_out = false;
+        let mut sheet_count = 9usize;
+        let mut sheet_cols = 3u32;
+        let mut scale_explicit = false;
         let mut it = args.iter();
         while let Some(a) = it.next() {
             let mut val = |name: &str| it.next().cloned().ok_or_else(|| format!("{name} needs a value"));
             match a.as_str() {
+                "--props-file" => {
+                    let path = val(a)?;
+                    file_props.extend(load_props_file(&path)?);
+                }
                 "--prop" | "-p" => {
                     let kv = val(a)?;
                     let (k, v) = kv.split_once('=').ok_or("--prop format must be key=value")?;
-                    props.insert(k.to_string(), v.to_string());
+                    cli_props.insert(k.to_string(), v.to_string());
                 }
                 "--frames" => {
                     let r = val(a)?;
@@ -1010,13 +1071,19 @@ impl Project {
                     frames = Some((s.parse().map_err(|_| "start frame is not a number")?, e.parse().map_err(|_| "end frame is not a number")?));
                 }
                 "--frame" => frame = val(a)?.parse().map_err(|_| "--frame is not a number")?,
+                "--count" => sheet_count = val(a)?.parse().map_err(|_| "--count is not a number")?,
+                "--cols" => sheet_cols = val(a)?.parse().map_err(|_| "--cols is not a number")?,
+                "--json" => json_out = true,
                 "--codec" => {
                     let c = val(a)?;
                     codec = Some(Codec::from_name(&c).ok_or_else(|| format!("unknown codec: {c}"))?);
                 }
                 "--crf" => quality.crf = Some(val(a)?.parse().map_err(|_| "--crf must be a number 0-63")?),
                 "--bitrate" => quality.bitrate = Some(val(a)?),
-                "--scale" => quality.scale = val(a)?.parse().map_err(|_| "--scale is not a number")?,
+                "--scale" => {
+                    quality.scale = val(a)?.parse().map_err(|_| "--scale is not a number")?;
+                    scale_explicit = true;
+                }
                 "--muted" => quality.muted = true,
                 "--every-nth-frame" => quality.every_nth_frame = val(a)?.parse().map_err(|_| "--every-nth-frame is not a number")?,
                 "--encoder" => quality.encoder = Some(val(a)?),
@@ -1042,12 +1109,40 @@ impl Project {
                 _ => positional.push(a.clone()),
             }
         }
+        let mut props = file_props;
+        props.extend(cli_props);
         let comp = |id: Option<&String>| -> Result<&Composition, String> {
             let id = id.ok_or("composition id is required")?;
             self.get(id).ok_or_else(|| format!("composition '{id}' does not exist (try `list`)"))
         };
         match positional.first().map(String::as_str) {
             None | Some("list") => {
+                if json_out {
+                    let items: Vec<serde_json::Value> = self
+                        .compositions
+                        .iter()
+                        .map(|c| {
+                            let r = c.resolve(&props);
+                            let (c2, err) = match &r {
+                                Ok((resolved, _)) => (resolved, None),
+                                Err(e) => (c, Some(e.as_str())),
+                            };
+                            serde_json::json!({
+                                "id": c.id,
+                                "width": c2.width,
+                                "height": c2.height,
+                                "fps": c2.fps,
+                                "duration": c2.duration,
+                                "duration_seconds": c2.duration as f64 / c2.fps as f64,
+                                "transparent": c2.background.a < 255,
+                                "schema": c.schema.iter().map(prop_spec_json).collect::<Vec<_>>(),
+                                "error": err,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?);
+                    return Ok(());
+                }
                 println!("Compositions:");
                 for c in &self.compositions {
                     let r = c.resolve(&props).map(|r| r.0);
@@ -1075,6 +1170,139 @@ impl Project {
                 }
                 Ok(())
             }
+            Some("inspect") => {
+                let c = comp(positional.get(1))?;
+                let (resolved, final_props) = c.resolve(&props)?;
+                let seqs = crate::timeline::collect(&resolved, &final_props);
+                let tracks = resolved.all_audio(&final_props);
+                if json_out {
+                    let obj = serde_json::json!({
+                        "id": resolved.id,
+                        "width": resolved.width,
+                        "height": resolved.height,
+                        "fps": resolved.fps,
+                        "duration": resolved.duration,
+                        "duration_seconds": resolved.duration as f64 / resolved.fps as f64,
+                        "transparent": resolved.background.a < 255,
+                        "props": *final_props,
+                        "schema": resolved.schema.iter().map(prop_spec_json).collect::<Vec<_>>(),
+                        "sequences": seqs.iter().map(|s| serde_json::json!({
+                            "name": s.name,
+                            "from": s.from,
+                            "duration": s.duration,
+                            "depth": s.depth,
+                        })).collect::<Vec<_>>(),
+                        "audio_tracks": tracks.len(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?);
+                } else {
+                    println!(
+                        "{}: {}x{} @ {}fps, {} frames ({:.2}s), {} sequence(s), {} audio track(s)",
+                        resolved.id,
+                        resolved.width,
+                        resolved.height,
+                        resolved.fps,
+                        resolved.duration,
+                        resolved.duration as f32 / resolved.fps,
+                        seqs.len(),
+                        tracks.len()
+                    );
+                    for s in &seqs {
+                        let indent = "  ".repeat(s.depth + 1);
+                        let name = s.name.as_deref().unwrap_or("<unnamed>");
+                        println!("{indent}{name}: frames {}..{} ({}f)", s.from, s.from + s.duration, s.duration);
+                    }
+                }
+                Ok(())
+            }
+            Some("validate") => {
+                let targets: Vec<&Composition> = match positional.get(1) {
+                    Some(id) => vec![comp(Some(id))?],
+                    None => self.compositions.iter().collect(),
+                };
+                let mut results = Vec::new();
+                let mut all_ok = true;
+                for c in targets {
+                    let res = c.resolve(&props).map(|(resolved, p)| {
+                        // Dry-evaluate first and last frame node trees to catch runtime panics/missing assets early.
+                        let _ = (resolved.component)(&resolved.ctx(0, &p));
+                        if resolved.duration > 1 {
+                            let _ = (resolved.component)(&resolved.ctx(resolved.duration - 1, &p));
+                        }
+                        resolved
+                    });
+                    match res {
+                        Ok(r) => results.push(serde_json::json!({
+                            "id": c.id,
+                            "ok": true,
+                            "width": r.width,
+                            "height": r.height,
+                            "fps": r.fps,
+                            "duration": r.duration,
+                        })),
+                        Err(e) => {
+                            all_ok = false;
+                            results.push(serde_json::json!({
+                                "id": c.id,
+                                "ok": false,
+                                "error": e,
+                            }));
+                        }
+                    }
+                }
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "ok": all_ok, "compositions": results })).map_err(|e| e.to_string())?);
+                } else {
+                    for r in &results {
+                        let id = r["id"].as_str().unwrap_or("");
+                        if r["ok"].as_bool().unwrap_or(false) {
+                            println!("✔ {id} ({}x{} @ {}fps, {}f)", r["width"], r["height"], r["fps"], r["duration"]);
+                        } else {
+                            println!("✖ {id}: {}", r["error"].as_str().unwrap_or("invalid"));
+                        }
+                    }
+                }
+                if all_ok { Ok(()) } else { Err("validation failed".into()) }
+            }
+            Some("sheet") => {
+                let c = comp(positional.get(1))?;
+                let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}-sheet.png", c.id));
+                ensure_parent(&out)?;
+                let (resolved, _) = c.resolve(&props)?;
+                let (start, end) = frames.unwrap_or((0, resolved.duration - 1));
+                if start > end || end >= resolved.duration || start < 0 {
+                    return Err(format!("frame range {start}-{end} is invalid (duration {})", resolved.duration));
+                }
+                let span = (end - start + 1) as usize;
+                let count = sheet_count.max(1).min(span);
+                let sample_frames: Vec<i64> = if count == 1 {
+                    vec![start]
+                } else {
+                    (0..count)
+                        .map(|i| start + ((end - start) as f64 * i as f64 / (count - 1) as f64).round() as i64)
+                        .collect()
+                };
+                let scale = if scale_explicit { quality.scale } else { 0.35 };
+                let t0 = Instant::now();
+                let (sw, sh) = c.render_contact_sheet(&sample_frames, sheet_cols, scale, &props, Path::new(&out))?;
+                if json_out {
+                    let obj = serde_json::json!({
+                        "ok": true,
+                        "composition": c.id,
+                        "output": out,
+                        "width": sw,
+                        "height": sh,
+                        "cols": sheet_cols.min(sample_frames.len() as u32),
+                        "frames": sample_frames,
+                        "scale": scale,
+                        "elapsed_sec": (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?);
+                } else {
+                    println!("✔ {out} ({sw}x{sh}, {} frames, {:.1}s)", sample_frames.len(), t0.elapsed().as_secs_f32());
+                }
+                Ok(())
+            }
             Some("render") => {
                 let c = comp(positional.get(1))?;
                 let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}.mp4", c.id));
@@ -1082,23 +1310,58 @@ impl Project {
                 let t0 = Instant::now();
                 let mut frames = frames;
                 let mut muted = quality.muted;
+                let resolved = c.resolve(&props)?.0;
                 if let Some((i, n)) = shard {
-                    let resolved = c.resolve(&props)?.0;
                     let range = frames.unwrap_or((0, resolved.duration - 1));
                     frames = Some(shard_range(range, i, n).ok_or_else(|| format!("shard {i}/{n} is empty: the range has fewer frames than shards"))?);
                     // Audio is added once by `merge` (no gaps at the joins).
                     muted = true;
                 }
-                c.render_video(&RenderOptions { frames, props, concurrency, codec, sequence_audio, muted, ..quality.with_output(&out) })?;
-                println!("✔ {out} ({:.1}s)", t0.elapsed().as_secs_f32());
+                let quiet = quality.quiet || json_out;
+                c.render_video(&RenderOptions { frames, props, concurrency, codec, sequence_audio, muted, quiet, ..quality.with_output(&out) })?;
+                let elapsed = t0.elapsed().as_secs_f64();
+                if json_out {
+                    let (w, h) = resolved.output_size(quality.scale);
+                    let (s, e) = frames.unwrap_or((0, resolved.duration - 1));
+                    let nth = quality.every_nth_frame.max(1) as i64;
+                    let rendered_frames = ((e - s) / nth) + 1;
+                    let bytes = std::fs::metadata(&out).map(|m| m.len()).ok();
+                    let obj = serde_json::json!({
+                        "ok": true,
+                        "composition": c.id,
+                        "output": out,
+                        "width": w,
+                        "height": h,
+                        "fps": resolved.fps / nth as f32,
+                        "frames": rendered_frames,
+                        "elapsed_sec": (elapsed * 1000.0).round() / 1000.0,
+                        "bytes": bytes,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?);
+                } else {
+                    println!("✔ {out} ({:.1}s)", elapsed as f32);
+                }
                 Ok(())
             }
             Some("still") => {
                 let c = comp(positional.get(1))?;
                 let out = positional.get(2).cloned().unwrap_or_else(|| format!("out/{}-{frame}.png", c.id));
                 ensure_parent(&out)?;
+                let resolved = c.resolve(&props)?.0;
                 c.render_still(frame, &props, Path::new(&out))?;
-                println!("✔ {out}");
+                if json_out {
+                    let obj = serde_json::json!({
+                        "ok": true,
+                        "composition": c.id,
+                        "frame": frame,
+                        "output": out,
+                        "width": resolved.width,
+                        "height": resolved.height,
+                    });
+                    println!("{}", serde_json::to_string_pretty(&obj).map_err(|e| e.to_string())?);
+                } else {
+                    println!("✔ {out}");
+                }
                 Ok(())
             }
             Some("all") => {
@@ -1216,6 +1479,34 @@ impl Composition {
     }
 }
 
+fn load_props_file(path: &str) -> Result<HashMap<String, String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("failed to read --props-file {path}: {e}"))?;
+    let val: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("invalid JSON in {path}: {e}"))?;
+    let obj = val.as_object().ok_or_else(|| format!("{path}: root JSON value must be an object"))?;
+    let mut out = HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        let s = match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Null => continue,
+            other => other.to_string(),
+        };
+        out.insert(k.clone(), s);
+    }
+    Ok(out)
+}
+
+fn prop_spec_json(s: &PropSpec) -> serde_json::Value {
+    match &s.kind {
+        PropKind::Text => serde_json::json!({ "key": s.key, "kind": "text", "default": s.default }),
+        PropKind::Number { min, max, step } => serde_json::json!({
+            "key": s.key, "kind": "number", "default": s.default, "min": min, "max": max, "step": step
+        }),
+        PropKind::Color => serde_json::json!({ "key": s.key, "kind": "color", "default": s.default }),
+        PropKind::Select(opts) => serde_json::json!({ "key": s.key, "kind": "select", "default": s.default, "options": opts }),
+        PropKind::Bool => serde_json::json!({ "key": s.key, "kind": "bool", "default": s.default }),
+    }
+}
+
 fn ensure_parent(out: &str) -> Result<(), String> {
     if let Some(p) = Path::new(out).parent() {
         if !p.as_os_str().is_empty() {
@@ -1223,4 +1514,46 @@ fn ensure_parent(out: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod agent_cli_tests {
+    use super::*;
+    use crate::node::{fill_frame, ken_burns, vignette};
+
+    #[test]
+    fn contact_sheet_and_helpers_work() {
+        let img = Arc::new(Pixmap::new(16, 16).unwrap());
+        let comp = Composition::new("Demo", 64, 36, 30.0, 30, move |ctx| {
+            crate::node::group([
+                fill_frame(ctx, Color::hex("#0f172a")),
+                ken_burns(&img, ctx, 1.0, 1.2, -10.0, -5.0),
+                vignette(ctx, 0.05, 0.7),
+            ])
+        })
+        .prop_number("seconds", 1.0, Some(0.5), Some(10.0));
+        let out = std::env::temp_dir().join(format!("rustmotion-sheet-test-{}.png", std::process::id()));
+        let (sw, sh) = comp.render_contact_sheet(&[0, 15, 29], 2, 0.5, &HashMap::new(), &out).unwrap();
+        assert_eq!((sw, sh), (32 * 2 + 2, 18 * 2 + 2));
+        assert!(out.exists());
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn cli_json_validate_and_props_file() {
+        let p = Project::new().add(
+            Composition::new("Test", 100, 100, 30.0, 10, |ctx| fill_frame(ctx, ctx.prop_color("bg")))
+                .prop_color("bg", "#112233")
+                .prop_number("n", 5.0, Some(1.0), Some(10.0)),
+        );
+        let props_path = std::env::temp_dir().join(format!("rustmotion-props-test-{}.json", std::process::id()));
+        std::fs::write(&props_path, r##"{"bg":"#ff0000","n":7}"##).unwrap();
+        let path_str = props_path.to_string_lossy().into_owned();
+        p.run_with(&["list".into(), "--json".into()]).unwrap();
+        p.run_with(&["inspect".into(), "Test".into(), "--props-file".into(), path_str.clone(), "--json".into()]).unwrap();
+        p.run_with(&["validate".into(), "--props-file".into(), path_str.clone(), "--json".into()]).unwrap();
+        let bad = p.run_with(&["validate".into(), "--prop".into(), "n=99".into(), "--json".into()]);
+        assert!(bad.is_err());
+        let _ = std::fs::remove_file(&props_path);
+    }
 }

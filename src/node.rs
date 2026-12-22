@@ -323,6 +323,37 @@ pub fn fill_frame(ctx: &Ctx, paint: impl Into<Paint>) -> Node {
     rect(0.0, 0.0, ctx.width as f32, ctx.height as f32).fill(paint)
 }
 
+/// Full-frame image with smooth Ken Burns zoom and pan over `ctx.progress()`.
+/// Pans from `(-pan_x/2, -pan_y/2)` to `(+pan_x/2, +pan_y/2)` while scaling from
+/// `start_scale` to `end_scale` around the frame center.
+pub fn ken_burns(pixmap: &Arc<Pixmap>, ctx: &Ctx, start_scale: f32, end_scale: f32, pan_x: f32, pan_y: f32) -> Node {
+    let p = ctx.progress().clamp(0.0, 1.0);
+    let (cx, cy) = ctx.center();
+    let scale = start_scale + (end_scale - start_scale) * p;
+    let tx = (p - 0.5) * pan_x;
+    let ty = (p - 0.5) * pan_y;
+    image(pixmap, 0.0, 0.0, ctx.width as f32, ctx.height as f32)
+        .translate(tx, ty)
+        .scale_at(scale, cx, cy)
+}
+
+/// Full-frame cinematic radial vignette (black, using the fast radial LUT path).
+pub fn vignette(ctx: &Ctx, inner_alpha: f32, outer_alpha: f32) -> Node {
+    let (cx, cy) = ctx.center();
+    let radius = (cx * cx + cy * cy).sqrt() * 1.05;
+    fill_frame(
+        ctx,
+        Paint::radial(
+            (cx, cy),
+            radius,
+            &[
+                (0.35, Color::BLACK.with_alpha(inner_alpha)),
+                (1.0, Color::BLACK.with_alpha(outer_alpha)),
+            ],
+        ),
+    )
+}
+
 /// `<Sequence from={from} durationInFrames={duration}>`
 pub fn sequence(from: i64, duration: i64, f: impl Fn(&Ctx) -> Node + Send + Sync + 'static) -> Node {
     Node::Sequence { from, duration: Some(duration), component: Arc::new(f), name: None }
