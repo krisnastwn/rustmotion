@@ -738,13 +738,20 @@ impl OutlineBuilder for Builder<'_> {
 mod tests {
     use super::*;
 
+    /// DejaVu Sans specifically (the tests rely on its Hebrew/Arabic coverage; other
+    /// "wide" system fonts, e.g. Segoe UI Symbol on Windows, lack those scripts).
     fn dejavu() -> Option<Font> {
-        Font::find(WIDE).ok()
+        Font::find(&["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf", "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"]).ok()
+    }
+
+    /// A bitmap (CBDT/sbix) emoji font: Noto Color Emoji or Apple Color Emoji.
+    fn bitmap_emoji() -> Option<Font> {
+        Font::find(&["/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", "/usr/share/fonts/noto/NotoColorEmoji.ttf", "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf", "/System/Library/Fonts/Apple Color Emoji.ttc"]).ok()
     }
 
     #[test]
     fn emoji_uses_color_bitmap() {
-        let (Some(dv), Ok(em)) = (dejavu(), Font::emoji()) else { return };
+        let (Some(dv), Some(em)) = (dejavu(), bitmap_emoji()) else { return };
         let f = dv.fallback(&em);
         let l = f.layout_text("Hey 🎬🚀👨‍👩‍👧", 0.0, 0.0, 64.0, Align::Left, 1.2, 0.0, None);
         assert!(l.path.is_some(), "plain text stays an outline");

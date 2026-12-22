@@ -167,7 +167,7 @@ pub(crate) fn downscale_box_rgba(src: &[u8], w: usize, h: usize, d: usize) -> Op
     let mut out = Pixmap::new(sw as u32, sh as u32)?;
     let dst = out.data_mut();
     let full_cnt = (d * d) as u32;
-    let full_recip = (((1u64 << 24) + full_cnt as u64 - 1) / full_cnt as u64) as u32;
+    let full_recip = (1u64 << 24).div_ceil(full_cnt as u64) as u32;
     let sstride = w * 4;
     for sy in 0..sh {
         let y0 = sy * d;
@@ -214,7 +214,7 @@ pub(crate) fn downscale_box_alpha(src: &[u8], w: usize, h: usize, d: usize) -> (
     let sh = h.div_ceil(d);
     let mut dst = vec![0u8; sw * sh];
     let full_cnt = (d * d) as u32;
-    let full_recip = (((1u64 << 24) + full_cnt as u64 - 1) / full_cnt as u64) as u32;
+    let full_recip = (1u64 << 24).div_ceil(full_cnt as u64) as u32;
     for sy in 0..sh {
         let y0 = sy * d;
         let y1 = (y0 + d).min(h);
@@ -428,7 +428,7 @@ fn blur_line_rgba(src: &[u8], dst: &mut [u8], n: usize, r: usize) {
         return;
     }
     let div = (2 * r + 1) as u64;
-    let recip = ((1u64 << 24) + div - 1) / div;
+    let recip = (1u64 << 24).div_ceil(div);
     let mut s0 = 0u32;
     let mut s1 = 0u32;
     let mut s2 = 0u32;
@@ -514,7 +514,7 @@ fn blur_line_alpha(src: &[u8], dst: &mut [u8], n: usize, r: usize) {
         return;
     }
     let div = (2 * r + 1) as u64;
-    let recip = ((1u64 << 24) + div - 1) / div;
+    let recip = (1u64 << 24).div_ceil(div);
     let mut sum = 0u32;
     let init_end = r.min(n - 1);
     for &v in &src[..=init_end] {

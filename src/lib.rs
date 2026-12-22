@@ -18,7 +18,7 @@
 //! }
 //! ```
 
-#![allow(clippy::should_implement_trait, clippy::type_complexity, clippy::too_many_arguments)]
+#![allow(clippy::should_implement_trait, clippy::type_complexity, clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use std::collections::HashMap;
 use std::sync::Arc;

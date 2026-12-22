@@ -174,10 +174,12 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
             let combine_ms = cv.get("combine_ms").and_then(Value::as_f64).unwrap_or(1200.0);
             captions::tiktok_pages(&raw, combine_ms)
         };
-        let mut style = CaptionStyle::default();
-        style.size = opt_f32(cv, "size", if height > width { 76.0 } else { 68.0 });
-        style.color = opt_color(cv, "color", Color::WHITE)?;
-        style.highlight = opt_color(cv, "highlight", Color::hex("#facc15"))?;
+        let mut style = CaptionStyle {
+            size: opt_f32(cv, "size", if height > width { 76.0 } else { 68.0 }),
+            color: opt_color(cv, "color", Color::WHITE)?,
+            highlight: opt_color(cv, "highlight", Color::hex("#facc15"))?,
+            ..Default::default()
+        };
         if let Some(arr) = cv.get("outline").and_then(Value::as_array) {
             if arr.len() == 2 {
                 if let (Some(c_str), Some(w)) = (arr[0].as_str(), arr[1].as_f64()) {
