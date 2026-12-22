@@ -2,7 +2,11 @@
 
 Make videos **programmatically with Rust**, inspired by [Remotion](https://remotion.dev).
 Every frame is a pure function `Fn(&Ctx) -> Node`: read the frame number, return a scene.
-Frames are rendered in parallel (rayon + tiny-skia) and then encoded by **ffmpeg**.
+
+- **2–6× faster than Remotion** at 1080p with ~60 ms startup — no Webpack, no Node.js, no headless Chromium.
+- **Lean native pipeline**: parallel `rayon` + `tiny-skia` rasterization with a recycled `Pixmap` ring buffer streamed straight to `ffmpeg` (plus `--hw` GPU encoding).
+- **Built for automation & AI agents**: zero-compile JSON spec runner (`render-spec`), structured `--json` CLI, contact-sheet QC (`sheet --safe-zones`), and built-in `--loudnorm -14`.
+- **MIT licensed** — single binary + `ffmpeg`, free for personal and commercial use at any scale.
 
 > **Status:** early (v0.3), not published on crates.io yet. The API may change.
 > rustmotion is an independent project and is not affiliated with or endorsed by Remotion;
@@ -24,13 +28,13 @@ Or start from the ready-made project in [`template/`](template) (copy the folder
 | `<Sequence from durationInFrames>`     | `sequence(from, duration, \|ctx\| …)`               |
 | `<Series>`                             | `Series::new().then(dur, …).then(dur, …).build()`   |
 | `<AbsoluteFill>`                       | `fill_frame(ctx, paint)`                            |
-| `<Img>`                                | `image(&load_png("a.png")?, x, y, w, h)`            |
+| `<Img>` (PNG/JPEG/WebP/GIF/SVG)        | `image(&load_image("a.png")?, x, y, w, h)` / `svg(&Svg::load("a.svg")?, x, y, w, h)` |
 | input props + Zod schema               | `.prop("k", "text")`, `.prop_number(..)`, `.prop_color(..)`, `.prop_select(..)`, `.prop_bool(..)` + `--prop k=v` → `ctx.prop_f32("k")`, `ctx.prop_color(..)`, … |
 | `calculateMetadata()`                  | `.calculate_metadata(\|mut m\| { m.duration = m.seconds(m.prop_f32("seconds")); m })` |
 | `@remotion/shapes`                     | `star`, `regular_polygon`, `triangle`, `pie`, `heart`, `ellipse` (+ `.radius(r)` for rounded corners) |
 | `@remotion/paths`                      | `svg_path("M0 0 L…")`, `.evolve(t)`, `.trim(a, b)`, `PathMeasure` (`length`, `point_at`), `interpolate_path(a, b, t)` |
 | `@remotion/captions`, SRT              | `captions::load("a.srt")` (SRT/VTT/JSON), `caption_pages`, `tiktok_pages`, `captions_at(..)`, `subtitle_at(..)` |
-| `<Img>` (JPEG/WebP/SVG), `<Gif>`, `@remotion/lottie` | `load_image("a.jpg")` (PNG/JPEG/WebP/GIF/SVG), `svg(&Svg::load("a.svg")?, x, y, w, h)`, `gif(&Gif::load("a.gif")?, ctx, x, y, w, h)`, `lottie(&Lottie::load("a.json")?, ctx, x, y, w, h)` |
+| `<Gif>`, `@remotion/lottie`            | `gif(&Gif::load("a.gif")?, ctx, x, y, w, h)`, `lottie(&Lottie::load("a.json")?, ctx, x, y, w, h)` |
 | `@remotion/motion-blur`                | `motion_blur(samples, shutter_angle, \|ctx\| …)` or `Composition::motion_blur(..)` |
 | `@remotion/google-fonts`, variable fonts | `Font::google("Poppins", 700)`, `Font::google_variable("Inter", false)`, `font.weight(650.0)`, `font.variation("wdth", 90.0)` |
 | `@remotion/three`                      | `Scene3d::new().camera(..).add(Object3d::new(Mesh::torus(..), color))` → `.render(x, y, w, h)`; `Mesh::load_obj("a.obj")` |
@@ -66,6 +70,18 @@ Measured at **1920×1080 @ 30fps** (software H.264 `libx264`, same machine, matc
 - **Predictable memory & hardware encoding**: Small memory footprint for long-form 15+ minute videos, plus `--hw` support (VideoToolbox / NVENC / QSV) for even faster exports.
 
 *(Single-machine macOS benchmark; real-world numbers vary by hardware, codec, and scene complexity.)*
+
+### How it renders & when to choose which
+
+| Aspect | `rustmotion` | Remotion |
+| :--- | :--- | :--- |
+| **Render pipeline** | Native Rust binary → parallel `rayon` + `tiny-skia` into a recycled `Pixmap` ring buffer → raw RGBA piped to `ffmpeg` stdin | Webpack/bundler → Headless Chromium (Puppeteer) frame-by-frame capture via DevTools IPC → `ffmpeg` |
+| **Layout & ecosystem** | Explicit coordinates + `vstack`/`hstack`/`center_in` helpers; zero browser/Node dependencies | Full HTML/CSS (Flexbox, Grid, Tailwind), entire npm & React ecosystem |
+| **3D** | Perspective 3D transforms (`rotate_3d`) & lightweight software mesh renderer (`Scene3d`) | Full WebGL / Three.js (`@remotion/three`, shaders, PBR) |
+| **Scaling & license** | Built-in `--shard k/N` + `merge`; **MIT License** | Remotion Lambda / Cloud Run; source-available (commercial license required at scale) |
+
+- **Choose `rustmotion`** for fast local/server rendering, low memory usage on long-form videos, automated/AI-agent pipelines (explainers, Shorts, data videos, captions), single-binary deployment, and unrestricted MIT licensing.
+- **Choose Remotion** when you need complex HTML/CSS/Tailwind layouts, existing React/npm UI libraries, full WebGL/Three.js scenes, or managed serverless rendering with Remotion Lambda.
 
 ## Requirements
 - Rust 1.75+
