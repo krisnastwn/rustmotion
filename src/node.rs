@@ -426,7 +426,31 @@ pub fn fill_frame(ctx: &Ctx, paint: impl Into<Paint>) -> Node {
     rect(0.0, 0.0, ctx.width as f32, ctx.height as f32).fill(paint)
 }
 
-/// Full-frame image with smooth Ken Burns zoom and pan over `ctx.progress()`.
+/// Built-in smooth Ken Burns camera motion presets (matching Remotion `ShotCard` motion curves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KenBurnsMotion {
+    ZoomIn,
+    ZoomOut,
+    PanLeft,
+    PanRight,
+    PunchIn,
+}
+
+impl KenBurnsMotion {
+    /// Parse from a case-insensitive string (`"zoomIn"`, `"zoom_out"`, `"pan-left"`, `"punchIn"`, ...).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+            "zoomin" => Some(Self::ZoomIn),
+            "zoomout" => Some(Self::ZoomOut),
+            "panleft" => Some(Self::PanLeft),
+            "panright" => Some(Self::PanRight),
+            "punchin" => Some(Self::PunchIn),
+            _ => None,
+        }
+    }
+}
+
+/// Full-frame cover-fitted image with smooth Ken Burns zoom and pan over `ctx.progress()`.
 /// Pans from `(-pan_x/2, -pan_y/2)` to `(+pan_x/2, +pan_y/2)` while scaling from
 /// `start_scale` to `end_scale` around the frame center.
 pub fn ken_burns(pixmap: &Arc<Pixmap>, ctx: &Ctx, start_scale: f32, end_scale: f32, pan_x: f32, pan_y: f32) -> Node {
@@ -435,9 +459,45 @@ pub fn ken_burns(pixmap: &Arc<Pixmap>, ctx: &Ctx, start_scale: f32, end_scale: f
     let scale = start_scale + (end_scale - start_scale) * p;
     let tx = (p - 0.5) * pan_x;
     let ty = (p - 0.5) * pan_y;
-    image(pixmap, 0.0, 0.0, ctx.width as f32, ctx.height as f32)
+    image_cover(pixmap, 0.0, 0.0, ctx.width as f32, ctx.height as f32)
         .translate(tx, ty)
         .scale_at(scale, cx, cy)
+}
+
+/// Full-frame cover-fitted image driven by a named [`KenBurnsMotion`] preset.
+pub fn ken_burns_motion(pixmap: &Arc<Pixmap>, ctx: &Ctx, motion: KenBurnsMotion) -> Node {
+    let p = ctx.progress().clamp(0.0, 1.0);
+    let (cx, cy) = ctx.center();
+    let (scale, tx, ty) = match motion {
+        KenBurnsMotion::ZoomIn => (1.04 + 0.045 * p, 0.0, 0.0),
+        KenBurnsMotion::ZoomOut => (1.085 - 0.045 * p, 0.0, 0.0),
+        KenBurnsMotion::PanLeft => (1.075, 22.0 - 44.0 * p, 0.0),
+        KenBurnsMotion::PanRight => (1.075, -22.0 + 44.0 * p, 0.0),
+        KenBurnsMotion::PunchIn => {
+            let lf = ctx.f().max(0.0);
+            let punch = 1.0 - (1.0 / (1.0 + lf * 0.45));
+            (1.035 + 0.04 * punch + 0.015 * p, 0.0, -5.0 * p)
+        }
+    };
+    image_cover(pixmap, 0.0, 0.0, ctx.width as f32, ctx.height as f32)
+        .translate(tx, ty)
+        .scale_at(scale, cx, cy)
+}
+
+/// Full-frame crimson impact pulse (`#FF3B30`) over the first `frames` of a scene.
+/// Returns an empty node once `ctx.f() >= frames`.
+pub fn danger_flash(ctx: &Ctx, frames: f32, max_alpha: f32) -> Node {
+    danger_flash_colored(ctx, Color::hex("#FF3B30"), frames, max_alpha)
+}
+
+/// Full-frame tinted impact flash over the first `frames` of a scene.
+pub fn danger_flash_colored(ctx: &Ctx, color: Color, frames: f32, max_alpha: f32) -> Node {
+    let lf = ctx.f();
+    if frames <= 0.0 || lf < 0.0 || lf >= frames {
+        return Node::Empty;
+    }
+    let alpha = (max_alpha * (1.0 - lf / frames)).clamp(0.0, 1.0);
+    fill_frame(ctx, color.with_alpha(alpha))
 }
 
 /// Full-frame cinematic radial vignette (black, using the fast radial LUT path).

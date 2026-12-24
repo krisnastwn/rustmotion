@@ -210,6 +210,10 @@ pub fn draw(node: &Node, pm: &mut Pixmap, ts: Transform, opacity: f32, ctx: &Ctx
             let sx = w / pixmap.width() as f32;
             let sy = h / pixmap.height() as f32;
             let combined = ts.pre_translate(*x, *y).pre_scale(sx, sy);
+            #[cfg(feature = "gpu")]
+            if crate::gpu::blit_image_gpu(pm, pixmap, combined, opacity) {
+                return;
+            }
             if !blit_bilinear_scaled(pm, pixmap, combined, opacity) {
                 let paint = PixmapPaint { opacity, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
                 pm.draw_pixmap(0, 0, pixmap.as_ref().as_ref(), &paint, combined, None);

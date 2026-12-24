@@ -15,7 +15,8 @@ use crate::captions::{self, CaptionPage, CaptionStyle};
 use crate::font::Font;
 use crate::images::load_image;
 use crate::node::{
-    fill_frame, group, image_contain, image_cover, ken_burns, rect, text, vignette, Color,
+    danger_flash_colored, fill_frame, group, image_contain, image_cover, ken_burns,
+    ken_burns_motion, rect, text, vignette, Color, KenBurnsMotion,
 };
 use crate::project::Composition;
 use crate::transitions::{Direction, Presentation, TransitionSeries};
@@ -61,6 +62,9 @@ struct ParsedScene {
     image: Option<Arc<Pixmap>>,
     fit_contain: bool,
     kb: Option<[f32; 4]>,
+    motion: Option<KenBurnsMotion>,
+    danger_flash: Option<(Color, f32, f32)>,
+    sfx: Option<(String, f32)>,
     vignette: Option<(f32, f32)>,
     title: Option<String>,
     subtitle: Option<String>,
@@ -132,6 +136,24 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
                 None
             }
         });
+        let motion = sv.get("motion").and_then(Value::as_str).and_then(KenBurnsMotion::parse);
+        let danger_flash = match sv.get("danger_flash") {
+            Some(Value::Bool(true)) => Some((Color::hex("#FF3B30"), 8.0, 0.26)),
+            Some(Value::Object(obj)) => {
+                let col = match obj.get("color").and_then(Value::as_str) {
+                    Some(c) => Color::parse(c).ok_or_else(|| format!("invalid danger_flash color: {c:?}"))?,
+                    None => Color::hex("#FF3B30"),
+                };
+                let frames = obj.get("frames").and_then(Value::as_f64).unwrap_or(8.0) as f32;
+                let alpha = obj.get("alpha").and_then(Value::as_f64).unwrap_or(0.26) as f32;
+                Some((col, frames, alpha))
+            }
+            _ => None,
+        };
+        let sfx = sv.get("sfx").and_then(Value::as_str).map(|p| {
+            let vol = opt_f32(sv, "sfx_volume", 0.30);
+            (resolve_path(base_dir, p).to_string_lossy().into_owned(), vol)
+        });
         let sc_vignette = sv.get("vignette").and_then(Value::as_array).and_then(|a| {
             if a.len() == 2 {
                 Some((a[0].as_f64()? as f32, a[1].as_f64()? as f32))
@@ -155,6 +177,9 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
             image,
             fit_contain,
             kb,
+            motion,
+            danger_flash,
+            sfx,
             vignette: sc_vignette,
             title: sv.get("title").and_then(Value::as_str).map(String::from),
             subtitle: sv.get("subtitle").and_then(Value::as_str).map(String::from),
@@ -203,14 +228,19 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
         None
     };
 
-    // Build TransitionSeries
+    // Build TransitionSeries + track per-scene start frames for per-scene SFX
     let mut series = TransitionSeries::new();
+    let mut scene_sfx_tracks: Vec<(i64, String, f32)> = Vec::new();
+    let mut cursor_frame: i64 = 0;
     let total_scenes = parsed_scenes.len();
     for (idx, sc) in parsed_scenes.into_iter().enumerate() {
         let trans = sc.transition.clone();
         let bfont = bold_font.clone();
         let rfont = regular_font.clone();
         let dur = sc.duration;
+        if let Some((sfx_path, sfx_vol)) = sc.sfx.clone() {
+            scene_sfx_tracks.push((cursor_frame, sfx_path, sfx_vol));
+        }
         let name = sc.name.clone().unwrap_or_else(|| format!("Scene {}", idx + 1));
         series = series.then_named(&name, dur, move |ctx: &Ctx| {
             let mut nodes = Vec::new();
@@ -220,6 +250,8 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
             if let Some(pm) = &sc.image {
                 let img_node = if let Some([s0, s1, px, py]) = sc.kb {
                     ken_burns(pm, ctx, s0, s1, px, py)
+                } else if let Some(mot) = sc.motion {
+                    ken_burns_motion(pm, ctx, mot)
                 } else if sc.fit_contain {
                     image_contain(pm, 0.0, 0.0, ctx.width as f32, ctx.height as f32)
                 } else {
@@ -229,6 +261,9 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
             }
             if let Some((a0, a1)) = sc.vignette {
                 nodes.push(vignette(ctx, a0, a1));
+            }
+            if let Some((col, frames, alpha)) = sc.danger_flash {
+                nodes.push(danger_flash_colored(ctx, col, frames, alpha));
             }
             if sc.title.is_some() || sc.subtitle.is_some() {
                 let is_vert = ctx.height > ctx.width;
@@ -251,9 +286,11 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
             }
             group(nodes)
         });
+        cursor_frame += dur;
         if idx + 1 < total_scenes {
             if let Some((tname, tframes)) = trans {
                 series = series.transition(parse_transition(&tname), tframes);
+                cursor_frame = (cursor_frame - tframes).max(0);
             }
         }
     }
@@ -280,6 +317,11 @@ pub fn parse_spec(json_str: &str, base_dir: &Path) -> Result<Composition, String
         group(layers)
     })
     .background(background);
+
+    // Attach per-scene SFX tracks
+    for (start_f, sfx_path, sfx_vol) in scene_sfx_tracks {
+        comp = comp.audio(Audio::new(sfx_path).from(start_f).volume(sfx_vol));
+    }
 
     // Attach audio tracks
     if let Some(audio_arr) = root.get("audio").and_then(Value::as_array) {
@@ -328,8 +370,8 @@ mod tests {
             "fps": 30,
             "vignette": [0.05, 0.6],
             "scenes": [
-                { "name": "Hook", "duration": 30, "background": "#0f172a", "title": "HELLO", "transition": "fade", "transition_frames": 6 },
-                { "name": "Body", "duration": 30, "background": "#1e293b", "subtitle": "World" }
+                { "name": "Hook", "duration": 30, "background": "#0f172a", "motion": "punchIn", "danger_flash": true, "title": "HELLO", "transition": "fade", "transition_frames": 6 },
+                { "name": "Body", "duration": 30, "background": "#1e293b", "motion": "zoomIn", "subtitle": "World" }
             ]
         }"##;
         let comp = parse_spec(json, Path::new(".")).unwrap();

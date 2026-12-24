@@ -30,6 +30,8 @@ pub mod captions;
 pub mod effects;
 pub mod font;
 pub mod google_fonts;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod images;
 pub mod lottie;
 pub mod node;
